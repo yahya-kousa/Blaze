@@ -27,11 +27,6 @@ pub fn compose(screen: &mut Screen, welcome: bool, frame_us: u128) {
         mods: Modifiers(Modifiers::BOLD),
         ..Style::default()
     };
-    let status = Style {
-        fg: Color::Indexed(230),
-        bg: Color::Indexed(235),
-        ..Style::default()
-    };
     let lines = [
         r"   (   ",
         r"  ) )  ",
@@ -51,6 +46,19 @@ pub fn compose(screen: &mut Screen, welcome: bool, frame_us: u128) {
             );
         }
     }
+    status_line(
+        screen,
+        format_args!(" [🔥 BLAZE]  Untitled"),
+        format_args!("Ln 1, Col 1 | UTF-8 | {frame_us}µs"),
+    );
+}
+pub fn status_line(screen: &mut Screen, left: fmt::Arguments<'_>, right: fmt::Arguments<'_>) {
+    let (w, h) = screen.size();
+    let status = Style {
+        fg: Color::Indexed(230),
+        bg: Color::Indexed(235),
+        ..Style::default()
+    };
     if h > 0 {
         for x in 0..w {
             screen.put(x, h - 1, ' ', status);
@@ -61,10 +69,10 @@ pub fn compose(screen: &mut Screen, welcome: bool, frame_us: u128) {
             y: h - 1,
             style: status,
         };
-        let _ = write!(row, " [🔥 BLAZE]  Untitled");
-        if w >= 60 {
+        let _ = row.write_fmt(left);
+        if w >= 60 && row.x < w - 32 {
             row.x = w - 32;
-            let _ = write!(row, "Ln 1, Col 1 | UTF-8 | {frame_us}µs");
+            let _ = row.write_fmt(right);
         }
     }
 }

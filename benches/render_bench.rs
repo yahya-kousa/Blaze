@@ -33,5 +33,35 @@ fn render(c: &mut Criterion) {
         );
     }
 }
-criterion_group!(benches, render);
+criterion_group!(benches, render, long_line);
 criterion_main!(benches);
+
+fn long_line(c: &mut Criterion) {
+    use blaze::{buffer::Buffer, editor::Editor};
+    use crossterm::event::KeyCode;
+    let text = "a".repeat(50 * 1024 * 1024);
+    let mut editor = Editor::default();
+    editor.buffer = Buffer::from_rope(ropey::Rope::from_str(&text));
+    drop(text);
+    let mut screen = Screen::new(120, 40);
+    editor.movement(KeyCode::End, false, 40);
+    let mut alternate = false;
+    c.bench_function("50 MiB line edit and frame 120x40", |b| {
+        b.iter(|| {
+            alternate = !alternate;
+            editor.edit(if alternate { "x" } else { "y" }, None, true);
+            screen.clear();
+            let cursor = editor.draw(&mut screen);
+            blaze::render::status_line(
+                &mut screen,
+                format_args!("sample [+]"),
+                format_args!("Col {}", cursor.0),
+            );
+            black_box(&mut screen)
+                .present(&mut io::sink(), cursor)
+                .unwrap();
+            editor.buffer.history(false);
+            editor.buffer.deltas.clear();
+        })
+    });
+}

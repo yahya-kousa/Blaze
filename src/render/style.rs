@@ -58,6 +58,7 @@ impl Style {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
+    pub(super) text: (usize, usize),
     pub ch: char,
     pub style: Style,
 }
@@ -65,6 +66,7 @@ impl Default for Cell {
     fn default() -> Self {
         Self {
             ch: ' ',
+            text: (0, 0),
             style: Style::default(),
         }
     }

@@ -1,9 +1,10 @@
+mod app;
 use blaze::{
-    render::{compose, screen::Screen},
+    render::screen::Screen,
     terminal::{self, TerminalGuard},
 };
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyEventKind},
     terminal::size,
 };
 use std::{
@@ -26,19 +27,26 @@ fn main() -> io::Result<()> {
         signal_hook::flag::register(sig, Arc::clone(&quit))?;
     }
     terminal::install_panic_hook();
+    let mut args = std::env::args_os().skip(1);
+    let path = args.next().map(std::path::PathBuf::from);
+    if args.next().is_some() {
+        return Err(io::Error::other("Usage: blaze [path]"));
+    }
+    let mut app = app::App::new(path)?;
     let _terminal = TerminalGuard::enter()?;
     // Install the resize event source before taking the initial size snapshot.
     event::poll(Duration::ZERO)?;
     let (w, h) = size()?;
     let mut screen = Screen::new(w, h);
-    let mut welcome = true;
+
     let mut dirty = true;
     let mut frame_us = 0;
-    while !quit.load(Ordering::Relaxed) {
+    while !quit.load(Ordering::Relaxed) && !app.quit {
+        dirty |= app.poll()?;
         if dirty {
             let start = Instant::now();
-            compose(&mut screen, welcome, frame_us);
-            screen.present(&mut io::stdout().lock(), (0, 0))?;
+            let cursor = app.draw(&mut screen, frame_us);
+            screen.present(&mut io::stdout().lock(), cursor)?;
             frame_us = start.elapsed().as_micros();
             dirty = false;
         }
@@ -51,14 +59,11 @@ fn main() -> io::Result<()> {
                 dirty = true;
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    break;
-                }
-                welcome = false;
+                app.key(key, screen.size().1.saturating_sub(1));
                 dirty = true;
             }
-            Event::Paste(_) => {
-                welcome = false;
+            Event::Paste(text) => {
+                app.paste(&text);
                 dirty = true;
             }
             _ => {}

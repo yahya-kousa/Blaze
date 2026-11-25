@@ -1,12 +1,14 @@
 use super::style::{Cell, Style};
 use std::io::{self, Write};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub struct Screen {
     width: usize,
     height: usize,
     front: Vec<Cell>,
     back: Vec<Cell>,
+    front_text: String,
+    back_text: String,
     output: Vec<u8>,
     redraw: bool,
 }
@@ -18,6 +20,8 @@ impl Screen {
             height: 0,
             front: Vec::new(),
             back: Vec::new(),
+            front_text: String::new(),
+            back_text: String::new(),
             output: Vec::new(),
             redraw: true,
         };
@@ -43,15 +47,31 @@ impl Screen {
     }
     pub fn clear(&mut self) {
         self.back.fill(Cell::default());
+        self.back_text.clear();
     }
 
     /// Place a printable glyph and return the number of columns consumed.
     pub fn put(&mut self, x: usize, y: usize, ch: char, style: Style) -> usize {
+        self.place(x, y, ch, style, ch.width().unwrap_or(0))
+    }
+    pub fn glyph(&mut self, x: usize, y: usize, text: &str, style: Style) -> usize {
+        let Some(ch) = text.chars().next() else {
+            return 0;
+        };
+        let width = self.place(x, y, ch, style, text.width());
+        if width > 0 && text.len() > ch.len_utf8() {
+            let start = self.back_text.len();
+            self.back_text.push_str(text);
+            self.back[y * self.width + x].text = (start, self.back_text.len());
+        }
+        width
+    }
+    fn place(&mut self, x: usize, y: usize, ch: char, style: Style, width: usize) -> usize {
         if x >= self.width || y >= self.height {
             return 0;
         }
-        let width = ch.width().unwrap_or(0);
-        if width == 0 || ch.is_control() || x + width > self.width {
+
+        if !(1..=2).contains(&width) || ch.is_control() || x + width > self.width {
             return 0;
         }
         let i = y * self.width + x;
@@ -63,9 +83,17 @@ impl Screen {
         if x + width < self.width && self.back[end].ch == '\0' {
             self.back[end] = Cell::default();
         }
-        self.back[i] = Cell { ch, style };
+        self.back[i] = Cell {
+            ch,
+            style,
+            text: (0, 0),
+        };
         if width == 2 {
-            self.back[i + 1] = Cell { ch: '\0', style };
+            self.back[i + 1] = Cell {
+                ch: '\0',
+                style,
+                text: (0, 0),
+            };
         }
         width
     }
@@ -86,7 +114,14 @@ impl Screen {
         let mut next = None;
         let mut style = None;
         for (i, cell) in self.back.iter().enumerate() {
-            if (!self.redraw && *cell == self.front[i]) || cell.ch == '\0' {
+            let old = self.front[i];
+            let glyph = &self.back_text[cell.text.0..cell.text.1];
+            if cell.ch == '\0'
+                || (!self.redraw
+                    && cell.ch == old.ch
+                    && cell.style == old.style
+                    && glyph == &self.front_text[old.text.0..old.text.1])
+            {
                 continue;
             }
             let (x, y) = (i % self.width, i / self.width);
@@ -97,8 +132,14 @@ impl Screen {
                 cell.style.emit(out)?;
                 style = Some(cell.style);
             }
-            out.extend_from_slice(cell.ch.encode_utf8(&mut [0; 4]).as_bytes());
-            next = Some((x + cell.ch.width().unwrap_or(1), y));
+            let width = if glyph.is_empty() {
+                out.extend_from_slice(cell.ch.encode_utf8(&mut [0; 4]).as_bytes());
+                cell.ch.width().unwrap_or(1)
+            } else {
+                out.extend_from_slice(glyph.as_bytes());
+                glyph.width()
+            };
+            next = Some((x + width, y));
         }
         let x = cursor.0.min(self.width.saturating_sub(1));
         let y = cursor.1.min(self.height.saturating_sub(1));
@@ -107,6 +148,7 @@ impl Screen {
         writer.write_all(out)?;
         writer.flush()?;
         std::mem::swap(&mut self.front, &mut self.back);
+        std::mem::swap(&mut self.front_text, &mut self.back_text);
         self.redraw = false;
         Ok(())
     }

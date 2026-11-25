@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "A low-latency terminal text editor"
 [dependencies]
+ropey = "1.6"
+sha2 = "0.10"
+memchr = "2"
+unicode-segmentation = "1.12"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 crossterm = "0.28"
 unicode-width = "0.2"
 signal-hook = "0.3"
