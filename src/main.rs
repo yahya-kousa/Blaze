@@ -17,6 +17,15 @@ use std::{
 };
 
 fn main() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if args.next().is_some() {
+        return Err(io::Error::other("Usage: blaze [path | --daemon]"));
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--daemon")) {
+        return blaze::daemon::serve(io::stdin().lock(), io::BufWriter::new(io::stdout()));
+    }
+    let path = first.map(std::path::PathBuf::from);
     let quit = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     for sig in [
@@ -27,11 +36,6 @@ fn main() -> io::Result<()> {
         signal_hook::flag::register(sig, Arc::clone(&quit))?;
     }
     terminal::install_panic_hook();
-    let mut args = std::env::args_os().skip(1);
-    let path = args.next().map(std::path::PathBuf::from);
-    if args.next().is_some() {
-        return Err(io::Error::other("Usage: blaze [path]"));
-    }
     let mut app = app::App::new(path)?;
     let _terminal = TerminalGuard::enter()?;
     // Install the resize event source before taking the initial size snapshot.
