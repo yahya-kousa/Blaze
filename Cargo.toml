@@ -1,0 +1,20 @@
+[package]
+name = "blaze"
+version = "0.1.0"
+edition = "2021"
+description = "A low-latency terminal text editor"
+[dependencies]
+crossterm = "0.28"
+unicode-width = "0.2"
+signal-hook = "0.3"
+[dev-dependencies]
+criterion = "0.5"
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+[[bench]]
+name = "render_bench"
+harness = false

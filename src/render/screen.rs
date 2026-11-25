@@ -1,0 +1,140 @@
+use super::style::{Cell, Style};
+use std::io::{self, Write};
+use unicode_width::UnicodeWidthChar;
+
+pub struct Screen {
+    width: usize,
+    height: usize,
+    front: Vec<Cell>,
+    back: Vec<Cell>,
+    output: Vec<u8>,
+    redraw: bool,
+}
+
+impl Screen {
+    pub fn new(width: u16, height: u16) -> Self {
+        let mut screen = Self {
+            width: 0,
+            height: 0,
+            front: Vec::new(),
+            back: Vec::new(),
+            output: Vec::new(),
+            redraw: true,
+        };
+        screen.resize(width, height);
+        screen
+    }
+
+    pub fn resize(&mut self, width: u16, height: u16) {
+        self.width = width.into();
+        self.height = height.into();
+        let len = self.width * self.height;
+        self.front.resize(len, Cell::default());
+        self.back.resize(len, Cell::default());
+        self.clear();
+        // Reserve for a cursor move, truecolor style and UTF-8 glyph per cell.
+        self.output.clear();
+        self.output.reserve(len * 80 + 128);
+        self.redraw = true;
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    pub fn clear(&mut self) {
+        self.back.fill(Cell::default());
+    }
+
+    /// Place a printable glyph and return the number of columns consumed.
+    pub fn put(&mut self, x: usize, y: usize, ch: char, style: Style) -> usize {
+        if x >= self.width || y >= self.height {
+            return 0;
+        }
+        let width = ch.width().unwrap_or(0);
+        if width == 0 || ch.is_control() || x + width > self.width {
+            return 0;
+        }
+        let i = y * self.width + x;
+        // Repair overlapping wide glyphs when painting another layer on top.
+        if self.back[i].ch == '\0' {
+            self.back[i - 1] = Cell::default();
+        }
+        let end = i + width;
+        if x + width < self.width && self.back[end].ch == '\0' {
+            self.back[end] = Cell::default();
+        }
+        self.back[i] = Cell { ch, style };
+        if width == 2 {
+            self.back[i + 1] = Cell { ch: '\0', style };
+        }
+        width
+    }
+
+    pub fn text(&mut self, mut x: usize, y: usize, text: &str, style: Style) {
+        for ch in text.chars() {
+            if x >= self.width || (ch.width() == Some(2) && x + 1 == self.width) {
+                break;
+            }
+            x += self.put(x, y, ch, style);
+        }
+    }
+
+    pub fn present(&mut self, writer: &mut impl Write, cursor: (usize, usize)) -> io::Result<()> {
+        let out = &mut self.output;
+        out.clear();
+        out.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
+        let mut next = None;
+        let mut style = None;
+        for (i, cell) in self.back.iter().enumerate() {
+            if (!self.redraw && *cell == self.front[i]) || cell.ch == '\0' {
+                continue;
+            }
+            let (x, y) = (i % self.width, i / self.width);
+            if next != Some((x, y)) {
+                write!(out, "\x1b[{};{}H", y + 1, x + 1)?;
+            }
+            if style != Some(cell.style) {
+                cell.style.emit(out)?;
+                style = Some(cell.style);
+            }
+            out.extend_from_slice(cell.ch.encode_utf8(&mut [0; 4]).as_bytes());
+            next = Some((x + cell.ch.width().unwrap_or(1), y));
+        }
+        let x = cursor.0.min(self.width.saturating_sub(1));
+        let y = cursor.1.min(self.height.saturating_sub(1));
+        write!(out, "\x1b[{};{}H\x1b[?25h\x1b[?2026l", y + 1, x + 1)?;
+        self.redraw = true;
+        writer.write_all(out)?;
+        writer.flush()?;
+        std::mem::swap(&mut self.front, &mut self.back);
+        self.redraw = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::style::{Color, Modifiers};
+
+    #[test]
+    fn dense_colored_frames_reuse_reserved_storage() {
+        let mut screen = Screen::new(80, 24);
+        let capacity = screen.output.capacity();
+        for phase in 0..3 {
+            for y in 0..24 {
+                for x in 0..80 {
+                    let shade = (x + y + phase) as u8;
+                    let style = Style {
+                        fg: Color::Rgb(255, shade, 250),
+                        bg: Color::Rgb(shade, 100, 255),
+                        mods: Modifiers(Modifiers::UNDERLINE | Modifiers::BOLD),
+                    };
+                    screen.put(x, y, 'λ', style);
+                }
+            }
+            screen.present(&mut io::sink(), (0, 0)).unwrap();
+            assert_eq!(screen.output.capacity(), capacity);
+        }
+    }
+}
