@@ -17,8 +17,12 @@ pub struct Editor {
     left: usize,
     goal: Option<usize>,
     scratch: String,
+    pub highlight: Option<crate::syntax::Highlight>,
 }
 impl Editor {
+    pub fn top(&self) -> usize {
+        self.top
+    }
     pub fn location(&self) -> (usize, usize) {
         let r = &self.buffer.doc.rope;
         let line = r.char_to_line(self.buffer.cursor.pos);
@@ -100,6 +104,8 @@ impl Editor {
         let r = &self.buffer.doc.rope;
         let gutter = (r.len_lines().ilog10() as usize + 2).min(w.saturating_sub(2));
         let width = w.saturating_sub(gutter).max(1);
+        self.scratch.clear();
+        self.scratch.reserve(width * 16);
         self.top = self
             .top
             .clamp(line.saturating_sub(rows.saturating_sub(1)), line);
@@ -107,7 +113,6 @@ impl Editor {
             .left
             .clamp(col.saturating_sub(width.saturating_sub(1)), col);
         // Measure only a viewport-sized suffix, even after End on a minified file.
-        self.scratch.clear();
         self.scratch.extend(
             self.buffer
                 .line_slice_bounded(line, self.left, col - self.left)
@@ -143,11 +148,17 @@ impl Editor {
             self.scratch.extend(slice.chars());
             let mut pos = r.line_to_char(number) + self.left;
             let mut x = gutter;
+            let row_spans = self
+                .highlight
+                .as_ref()
+                .filter(|h| h.version == self.buffer.doc.version && h.lines.contains(&number))
+                .map(|h| h.spans[number - h.lines.start].as_slice())
+                .unwrap_or_default();
             for g in self.scratch.graphemes(true) {
                 if x >= w || g.contains(['\r', '\n']) {
                     break;
                 }
-                let style = if selection.contains(&pos) {
+                let mut style = if selection.contains(&pos) {
                     Style {
                         mods: Modifiers(Modifiers::REVERSED),
                         ..Default::default()
@@ -155,6 +166,14 @@ impl Editor {
                 } else {
                     Style::default()
                 };
+                let candidates = row_spans.partition_point(|(r, _)| r.start <= pos);
+                if let Some((_, color)) = row_spans[..candidates]
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(&pos))
+                {
+                    style.fg = *color;
+                }
                 if g == "\t" {
                     for _ in 0..4 {
                         s.put(x, y, ' ', style);

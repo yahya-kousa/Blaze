@@ -25,22 +25,7 @@ fn workspace_path(uri: &str) -> io::Result<String> {
     if !path.starts_with('/') {
         return Err(invalid());
     }
-    let mut bytes = Vec::with_capacity(path.len());
-    let mut input = path.bytes();
-    while let Some(byte) = input.next() {
-        if byte == b'%' {
-            let mut digit = || {
-                input
-                    .next()
-                    .and_then(|c| char::from(c).to_digit(16))
-                    .ok_or_else(invalid)
-            };
-            bytes.push((digit()? * 16 + digit()?) as u8);
-        } else {
-            bytes.push(byte)
-        }
-    }
-    String::from_utf8(bytes).map_err(|_| invalid())
+    crate::uri::decode_path(path)
 }
 impl Proxy {
     pub async fn start(

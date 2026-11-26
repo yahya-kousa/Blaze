@@ -56,7 +56,9 @@ fn session(mut input: impl Read, tx: mpsc::Sender<Response>) -> io::Result<()> {
                 }
                 _ if !ready => Ok(Response::error(400, "version handshake required")),
                 Request::Ping => Ok(Response::Pong),
-                Request::OpenFile { path } => files.open(path),
+                Request::ListDirectory { path } => files::list_directory(&path),
+                Request::OpenFile { path } => files.open(path, false),
+                Request::OpenNew { path } => files.open(path, true),
                 Request::SaveFile {
                     path,
                     expected_sha256,

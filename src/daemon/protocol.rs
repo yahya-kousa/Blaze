@@ -55,6 +55,12 @@ pub enum DaemonRequest {
         json_rpc: Vec<u8>,
     },
     Ping,
+    ListDirectory {
+        path: String,
+    },
+    OpenNew {
+        path: String,
+    },
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub enum DaemonResponse {
@@ -95,6 +101,15 @@ pub enum DaemonResponse {
     LspError {
         message: String,
     },
+    Directory {
+        path: String,
+        entries: Vec<DirectoryEntry>,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub directory: bool,
 }
 impl DaemonResponse {
     pub(super) fn error(code: u32, message: impl ToString) -> Self {

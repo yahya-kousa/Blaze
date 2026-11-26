@@ -4,4 +4,6 @@ pub mod daemon;
 pub mod editor;
 pub mod lsp;
 pub mod render;
+pub mod syntax;
 pub mod terminal;
+mod uri;

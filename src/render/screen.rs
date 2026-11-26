@@ -36,9 +36,13 @@ impl Screen {
         self.front.resize(len, Cell::default());
         self.back.resize(len, Cell::default());
         self.clear();
+        // A composed viewport reads at most four scalars per cell.
+        self.front_text.clear();
+        self.front_text.reserve(len * 16);
+        self.back_text.reserve(len * 16);
         // Reserve for a cursor move, truecolor style and UTF-8 glyph per cell.
         self.output.clear();
-        self.output.reserve(len * 80 + 128);
+        self.output.reserve(len * 96 + 128);
         self.redraw = true;
     }
 
@@ -115,15 +119,21 @@ impl Screen {
         let mut style = None;
         for (i, cell) in self.back.iter().enumerate() {
             let old = self.front[i];
-            let glyph = &self.back_text[cell.text.0..cell.text.1];
-            if cell.ch == '\0'
-                || (!self.redraw
-                    && cell.ch == old.ch
-                    && cell.style == old.style
-                    && glyph == &self.front_text[old.text.0..old.text.1])
-            {
+            if cell.ch == '\0' {
                 continue;
             }
+            if !self.redraw && cell.ch == old.ch && cell.style == old.style {
+                let same_text = if cell.text.1 == 0 || old.text.1 == 0 {
+                    cell.text.1 == old.text.1
+                } else {
+                    self.back_text[cell.text.0..cell.text.1]
+                        == self.front_text[old.text.0..old.text.1]
+                };
+                if same_text {
+                    continue;
+                }
+            }
+            let glyph = &self.back_text[cell.text.0..cell.text.1];
             let (x, y) = (i % self.width, i / self.width);
             if next != Some((x, y)) {
                 write!(out, "\x1b[{};{}H", y + 1, x + 1)?;
@@ -163,7 +173,9 @@ mod tests {
     fn dense_colored_frames_reuse_reserved_storage() {
         let mut screen = Screen::new(80, 24);
         let capacity = screen.output.capacity();
+        let glyph_capacity = screen.front_text.capacity();
         for phase in 0..3 {
+            screen.clear();
             for y in 0..24 {
                 for x in 0..80 {
                     let shade = (x + y + phase) as u8;
@@ -172,11 +184,12 @@ mod tests {
                         bg: Color::Rgb(shade, 100, 255),
                         mods: Modifiers(Modifiers::UNDERLINE | Modifiers::BOLD),
                     };
-                    screen.put(x, y, 'λ', style);
+                    screen.glyph(x, y, "e\u{301}", style);
                 }
             }
             screen.present(&mut io::sink(), (0, 0)).unwrap();
             assert_eq!(screen.output.capacity(), capacity);
+            assert_eq!(screen.front_text.capacity(), glyph_capacity);
         }
     }
 }

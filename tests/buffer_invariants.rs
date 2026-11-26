@@ -57,3 +57,27 @@ fn long_line_and_wrapped_multichunk_search() {
         Some(100000..101700)
     );
 }
+
+#[test]
+fn search_matches_flat_reference_for_wrapping_and_overlaps() {
+    let text = "éaaaa火aabaa".repeat(1200);
+    let rope = Rope::from_str(&text);
+    let mut scratch = search::Search::default();
+    for query in ["aa", "aabaaé", "火", "missing", "éaaaa火aabaaéaaaa火"] {
+        let starts: Vec<_> = text
+            .char_indices()
+            .enumerate()
+            .filter_map(|(index, (byte, _))| text[byte..].starts_with(query).then_some(index))
+            .collect();
+        for pos in [0, 1, 1000, 1023, 2027, rope.len_chars()] {
+            let forward = starts.iter().find(|&&i| i >= pos).or(starts.first());
+            let back = starts.iter().rev().find(|&&i| i < pos).or(starts.last());
+            for (backward, expected) in [(false, forward), (true, back)] {
+                assert_eq!(
+                    scratch.find(&rope, query, pos, backward),
+                    expected.map(|&i| i..i + query.chars().count())
+                );
+            }
+        }
+    }
+}

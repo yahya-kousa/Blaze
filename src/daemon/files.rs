@@ -72,11 +72,17 @@ pub(super) struct Files {
     open: HashMap<String, Mirror>,
 }
 impl Files {
-    pub fn open(&mut self, path: String) -> io::Result<Response> {
+    pub fn open(&mut self, path: String, new_only: bool) -> io::Result<Response> {
         let p = Path::new(&path);
         let mut bytes = Vec::new();
         let mut stamp = None;
         let resolved = match fs::canonicalize(p) {
+            Ok(_) if new_only => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "File already exists",
+                ))
+            }
             Ok(target) => {
                 let meta = fs::metadata(&target)?;
                 if !meta.is_file() || meta.len() > MAX_FILE as u64 {
@@ -94,7 +100,10 @@ impl Files {
                 });
                 target
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(p).is_err() => {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
+            {
                 p.to_owned()
             }
             Err(e) => return Err(e),
@@ -180,4 +189,31 @@ impl Files {
             }
         }
     }
+}
+
+pub(super) fn list_directory(path: &str) -> io::Result<Response> {
+    use super::protocol::DirectoryEntry;
+    let canonical = fs::canonicalize(path)?;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&canonical)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("directory contains a non-UTF-8 filename"))?;
+        let directory = entry.metadata().map(|m| m.is_dir()).unwrap_or(false);
+        entries.push(DirectoryEntry { name, directory });
+        if entries.len() > 100_000 {
+            return Err(invalid("directory has too many entries"));
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.directory
+            .cmp(&a.directory)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(Response::Directory {
+        path: canonical.to_string_lossy().into_owned(),
+        entries,
+    })
 }

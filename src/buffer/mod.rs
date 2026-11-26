@@ -8,6 +8,7 @@ pub struct Snapshot {
     pub rope: Rope,
     pub version: u64,
     pub state: u64,
+    pub last_edit: Option<ByteDelta>,
 }
 impl Snapshot {
     pub fn utf16_position(&self, pos: usize) -> (usize, usize) {
@@ -102,7 +103,7 @@ impl Buffer {
             pos: range.start + text.chars().count(),
             anchor: None,
         };
-        self.deltas.push(ByteDelta {
+        self.push_delta(ByteDelta {
             start_byte: start,
             end_byte: end,
             replacement: Rope::from_str(text),
@@ -116,11 +117,11 @@ impl Buffer {
             (&mut self.undo, &mut self.redo)
         };
         if let Some(h) = from.pop() {
-            self.deltas.push(ByteDelta {
+            let delta = ByteDelta {
                 start_byte: h.start,
                 end_byte: h.end,
                 replacement: h.rope.byte_slice(h.start..h.previous_end).into(),
-            });
+            };
             to.push(History {
                 rope: std::mem::replace(&mut self.doc.rope, h.rope),
                 state: std::mem::replace(&mut self.doc.state, h.state),
@@ -130,7 +131,12 @@ impl Buffer {
                 previous_end: h.end,
             });
             self.doc.version += 1;
+            self.push_delta(delta);
         }
+    }
+    fn push_delta(&mut self, delta: ByteDelta) {
+        self.doc.last_edit = Some(delta.clone());
+        self.deltas.push(delta);
     }
     pub fn line_slice_bounded(&self, line: usize, offset: usize, max: usize) -> RopeSlice<'_> {
         let s = self.doc.rope.line(line);
