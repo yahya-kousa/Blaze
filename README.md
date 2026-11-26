@@ -97,3 +97,38 @@ python3 tests/ssh_loopback.py target/release/blaze
 ```
 
 The PTY tests cover terminal recovery, stale completion responses, and language-server failure. The SSH fixture covers host-key verification, authentication, remote saves, disconnect recovery, browser actions, and temporary daemon upload.
+
+### Leak checks and CPU profiles
+
+On Linux x86-64, the Rust and PTY suite passed under LeakSanitizer. The same instrumented binary passed the SSH loopback fixture, including reconnects and emergency saves. LeakSanitizer produced no reports in these runs.
+
+Use a nightly Rust toolchain for the sanitizer build. The target directory keeps the instrumented binary separate from the normal build.
+
+```sh
+CARGO_TARGET_DIR=target/lsan RUSTFLAGS=-Zsanitizer=leak \
+  LSAN_OPTIONS=exitcode=97 cargo +nightly test --locked --target x86_64-unknown-linux-gnu
+LSAN_OPTIONS=exitcode=97 \
+  python3 tests/ssh_loopback.py target/lsan/x86_64-unknown-linux-gnu/debug/blaze
+```
+
+These user-space profiles used seven seconds per Criterion workload on the same Linux x86-64 host. Percentages are shares of all samples in each workload.
+
+| Workload | Samples | Largest sampled costs |
+|---|---:|---|
+| Incremental 120×40 render | 3,538 | `Screen::present` 65.3%, frame composition 27.2% |
+| Absent literal in the rope | 3,446 | `memchr` AVX2 matcher 52.2%, Ropey chunk iteration 9.6% |
+
+Build the symbolized benchmarks and note the executable paths Cargo prints.
+
+```sh
+CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=none \
+  cargo bench --locked --bench render_bench --bench search_bench --no-run
+```
+
+Run the renderer workload under user-space sampling. For search, use the search benchmark executable and select `absent literal`.
+
+```sh
+perf record -e task-clock:u -F 499 -o /tmp/blaze-render.perf -- \
+  /path/to/render_bench --bench 'incremental 120x40' --profile-time 7 --noplot
+perf report --stdio --sort symbol -i /tmp/blaze-render.perf
+```
