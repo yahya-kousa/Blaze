@@ -7,7 +7,7 @@ use blaze::{
     },
     buffer::{Buffer, Cursor},
     editor::Editor,
-    lsp::{identifier_character, CompletionTrigger},
+    lsp::{identifier_character, Action, CompletionTrigger, Diagnostics, Output},
     render::{compose, screen::Screen, status_line},
 };
 use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
@@ -16,8 +16,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod lsp_panel;
 mod path_completion;
 mod project_picker;
+use lsp_panel::{Content as LspContent, Panel as LspPanel};
 use path_completion::{PathAction, PathCompletion};
 use project_picker::{Mode as ProjectMode, Picker as ProjectPicker};
 
@@ -36,6 +38,7 @@ enum Prompt {
     NewFile,
     Open,
     Project,
+    LspInfo,
     Ssh,
     Switch,
 }
@@ -53,6 +56,10 @@ enum Finish {
     Close,
     Quit,
     Switch(Target),
+}
+enum Jump {
+    Character(usize, usize),
+    Utf16(usize, usize),
 }
 #[derive(Default)]
 struct Document {
@@ -82,6 +89,8 @@ struct CodeTools {
     choice: usize,
     server: Option<&'static str>,
     attempted: bool,
+    diagnostics: Option<Diagnostics>,
+    panel: Option<LspPanel>,
 }
 impl CodeTools {
     fn dismiss(&mut self) {
@@ -95,6 +104,8 @@ impl CodeTools {
         self.synced_version = None;
         self.attempted = false;
         self.server = None;
+        self.diagnostics = None;
+        self.panel = None;
     }
 }
 struct PasswordPrompt {
@@ -117,7 +128,7 @@ pub struct App {
     prompt: Prompt,
     input: String,
     paths: PathCompletion,
-    project_jump: Option<(usize, usize)>,
+    pending_jump: Option<Jump>,
     status: String,
     welcome: bool,
     loading: bool,
@@ -168,7 +179,7 @@ impl App {
             paths: PathCompletion::default(),
             project: None,
             project_root: None,
-            project_jump: None,
+            pending_jump: None,
             status: if loading {
                 "Loading…".into()
             } else {
@@ -376,21 +387,11 @@ impl App {
                 if let Some(hit) = picker.selected() {
                     let path = picker.root.join(&hit.path);
                     let location = hit.location;
-                    let already_open = self.find_tab(&path).is_some();
                     self.project = None;
-                    self.prompt = Prompt::None;
-                    let target = if self.remote_file {
-                        Target::Remote(path.to_string_lossy().into_owned())
-                    } else {
-                        Target::Local(path)
-                    };
-                    self.request_open(target);
-                    if self.loading || already_open {
-                        self.project_jump = location;
-                        if !self.loading {
-                            self.apply_project_jump();
-                        }
-                    }
+                    self.open_location(
+                        path,
+                        location.map(|(line, column)| Jump::Character(line, column)),
+                    );
                 } else if picker.mode == ProjectMode::QuickOpen && !picker.started {
                     self.scan_project();
                 }
@@ -407,8 +408,28 @@ impl App {
         }
     }
 
-    fn apply_project_jump(&mut self) {
-        if let Some((line, column)) = self.project_jump.take() {
+    fn open_location(&mut self, path: PathBuf, jump: Option<Jump>) {
+        let already_open = self.find_tab(&path).is_some();
+        self.prompt = Prompt::None;
+        let target = if self.remote_file {
+            Target::Remote(path.to_string_lossy().into_owned())
+        } else {
+            Target::Local(path)
+        };
+        self.request_open(target);
+        if self.loading || already_open {
+            self.pending_jump = jump;
+            if !self.loading {
+                self.apply_jump();
+            }
+        }
+    }
+
+    fn apply_jump(&mut self) {
+        if let Some(jump) = self.pending_jump.take() {
+            let (line, column) = match jump {
+                Jump::Character(line, column) | Jump::Utf16(line, column) => (line, column),
+            };
             let buffer = &mut self.document.editor.buffer;
             let rope = &buffer.doc.rope;
             let line = line.min(rope.len_lines() - 1);
@@ -418,7 +439,14 @@ impl App {
             } else {
                 blaze::buffer::boundary(rope, rope.line_to_char(line + 1), false)
             };
-            let pos = start + column.min(end - start);
+            let pos = match jump {
+                Jump::Character(..) => start + column.min(end - start),
+                Jump::Utf16(..) => {
+                    let start = rope.char_to_utf16_cu(start);
+                    let end = rope.char_to_utf16_cu(end);
+                    rope.utf16_cu_to_char(start + column.min(end - start))
+                }
+            };
             buffer.break_group();
             buffer.cursor = Cursor { pos, anchor: None };
         }
@@ -703,7 +731,11 @@ impl App {
     }
 
     fn request_code_tools(&mut self, trigger: CompletionTrigger) {
-        let complete = trigger != CompletionTrigger::Sync;
+        let complete = matches!(
+            trigger,
+            CompletionTrigger::Automatic | CompletionTrigger::Manual
+        );
+        let sync = trigger == CompletionTrigger::Sync;
         if self.document.editor.read_only
             || self.loading
             || (complete && !self.document.editor.buffer.cursor.selection().is_empty())
@@ -711,7 +743,7 @@ impl App {
             return;
         }
         let version = self.document.editor.buffer.doc.version;
-        if !complete
+        if sync
             && (self.code.grammar.is_none()
                 || self.code.synced_version == Some(version)
                 || (self.remote_file && self.connection.is_none()))
@@ -734,6 +766,88 @@ impl App {
         };
         worker.send_replace(Some(request));
         self.code.synced_version = Some(version);
+    }
+
+    fn request_lsp_action(&mut self, action: Action) {
+        if self.code.grammar.is_none() || self.document.editor.read_only {
+            self.status = "No language server for this file".into();
+            return;
+        }
+        self.request_code_tools(CompletionTrigger::Action(action));
+        self.status = "Waiting for language server…".into();
+    }
+
+    fn diagnostics(&self) -> Option<&Diagnostics> {
+        self.code
+            .diagnostics
+            .as_ref()
+            .filter(|diagnostics| diagnostics.version == self.document.editor.buffer.doc.version)
+    }
+
+    fn open_diagnostics(&mut self) {
+        let Some(diagnostics) = self
+            .diagnostics()
+            .filter(|diagnostics| !diagnostics.items.is_empty())
+        else {
+            self.status = "No diagnostics for this buffer".into();
+            return;
+        };
+        let doc = &self.document.editor.buffer.doc;
+        let rows = diagnostics
+            .items
+            .iter()
+            .map(|item| {
+                let severity = match item.severity {
+                    1 => "Error",
+                    2 => "Warning",
+                    3 => "Info",
+                    4 => "Hint",
+                    _ => "Diagnostic",
+                };
+                let line = doc.rope.char_to_line(item.offset);
+                let col = item.offset - doc.rope.line_to_char(line);
+                (
+                    item.offset,
+                    format!(
+                        "{severity} {}:{}  {}",
+                        line + 1,
+                        col + 1,
+                        item.message.replace(['\n', '\r', '\t'], " ")
+                    ),
+                )
+            })
+            .collect();
+        self.code.panel = Some(LspPanel::new(LspContent::Diagnostics(rows)));
+        self.prompt = Prompt::LspInfo;
+    }
+
+    fn handle_lsp_output(&mut self, result: Result<Output, String>) {
+        match result {
+            Ok(Output::Definition {
+                path,
+                line,
+                character,
+            }) => {
+                if self.loading || self.saving {
+                    self.status = "Wait for the current file operation to finish".into();
+                } else {
+                    self.open_location(path, Some(Jump::Utf16(line, character)));
+                }
+            }
+            Ok(Output::Hover(text)) => {
+                self.code.panel = Some(LspPanel::new(LspContent::Hover(text)));
+                self.status.clear();
+                self.prompt = Prompt::LspInfo;
+            }
+            Ok(Output::Formatting { range, text }) => {
+                let (line, column) = self.document.editor.location();
+                self.document.editor.buffer.replace(range, &text, false);
+                self.pending_jump = Some(Jump::Character(line, column));
+                self.apply_jump();
+                self.status = "Formatted".into();
+            }
+            Err(message) => self.status = message.chars().filter(|ch| !ch.is_control()).collect(),
+        }
     }
     fn schedule_highlights(&mut self, rows: usize) {
         let Some(grammar) = self.code.grammar else {
@@ -913,6 +1027,9 @@ impl App {
                     {
                         self.code.attempted = true;
                         self.code.server = result.server;
+                        if result.server.is_none() {
+                            self.code.diagnostics = None;
+                        }
                         if result.trigger != CompletionTrigger::Sync
                             && result.generation == self.code.completion_id
                             && result.cursor == self.document.editor.buffer.cursor.pos
@@ -928,9 +1045,25 @@ impl App {
                         }
                     }
                 }
+                Reply::Diagnostics(diagnostics) => {
+                    if diagnostics.session == self.code.completion_session
+                        && diagnostics.version == self.document.editor.buffer.doc.version
+                    {
+                        self.code.diagnostics = Some(diagnostics);
+                    }
+                }
+                Reply::LspAction(action) => {
+                    if action.session == self.code.completion_session
+                        && action.generation == self.code.completion_id
+                        && action.version == self.document.editor.buffer.doc.version
+                        && self.prompt == Prompt::None
+                    {
+                        self.handle_lsp_output(action.result);
+                    }
+                }
                 Reply::Directory(result) => {
                     self.loading = false;
-                    self.project_jump = None;
+                    self.pending_jump = None;
                     match result {
                         Ok(listing) => {
                             self.browser.load(listing);
@@ -991,7 +1124,7 @@ impl App {
                     }
                     self.loading = false;
                     self.reloading = false;
-                    self.project_jump = None;
+                    self.pending_jump = None;
                     self.browser.expanding = None;
                     self.document.full_save = true;
                     if self.prompt == Prompt::Open
@@ -1020,14 +1153,14 @@ impl App {
                                 || self.prompt == Prompt::Browser =>
                         {
                             self.reloading = false;
-                            self.project_jump = None;
+                            self.pending_jump = None;
                             self.status = e.to_string();
                             continue;
                         }
                         Err(e) => return Err(e),
                     };
                     self.open_tab(file);
-                    self.apply_project_jump();
+                    self.apply_jump();
                 }
                 Reply::Saved {
                     result,
@@ -1122,6 +1255,34 @@ impl App {
         self.pending_search = None;
     }
     fn modal(&mut self, key: KeyEvent) {
+        if self.prompt == Prompt::LspInfo {
+            match key.code {
+                K::Esc | K::F(1) | K::F(8) => {
+                    self.code.panel = None;
+                    self.close_prompt();
+                }
+                K::Up | K::Down | K::PageUp | K::PageDown => {
+                    if let Some(panel) = &mut self.code.panel {
+                        let page = matches!(key.code, K::PageUp | K::PageDown);
+                        panel.move_selection(
+                            matches!(key.code, K::Down | K::PageDown),
+                            if page { 8 } else { 1 },
+                        );
+                    }
+                }
+                K::Enter => {
+                    if let Some(pos) = self.code.panel.as_ref().and_then(LspPanel::jump) {
+                        let buffer = &mut self.document.editor.buffer;
+                        buffer.break_group();
+                        buffer.cursor = Cursor { pos, anchor: None };
+                        self.code.panel = None;
+                        self.close_prompt();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.prompt == Prompt::Project {
             self.project_key(key);
             return;
@@ -1618,6 +1779,10 @@ impl App {
                     self.code.restart();
                     self.request_code_tools(CompletionTrigger::Sync);
                 }
+                K::F(1) => self.request_lsp_action(Action::Hover),
+                K::F(8) => self.open_diagnostics(),
+                K::F(10) => self.request_lsp_action(Action::Format),
+                K::F(12) => self.request_lsp_action(Action::Definition),
                 K::Tab => self.document.editor.edit("\t", None, false),
                 K::Enter => {
                     let r = &self.document.editor.buffer.doc.rope;
@@ -1753,6 +1918,11 @@ impl App {
         if let Some(picker) = &self.project {
             return picker.draw(s);
         }
+        if self.prompt == Prompt::LspInfo {
+            if let Some(panel) = &mut self.code.panel {
+                return panel.draw(s);
+            }
+        }
         let (w, h) = s.size();
         let top_edge = self.draw_tabs(s);
         let tree_focused = matches!(self.prompt, Prompt::Browser | Prompt::NewFile);
@@ -1817,7 +1987,11 @@ impl App {
             Prompt::Search => "Find: ",
             Prompt::HostKey => "Accept host key? [y/N]",
             Prompt::Recovery => "Local copy path: ",
-            Prompt::Browser | Prompt::NewFile | Prompt::Open | Prompt::Project => "",
+            Prompt::Browser
+            | Prompt::NewFile
+            | Prompt::Open
+            | Prompt::Project
+            | Prompt::LspInfo => "",
             Prompt::None => "",
         };
         if self.prompt != Prompt::None {
@@ -1884,10 +2058,18 @@ impl App {
                         ""
                     });
             let lsp = if code.is_empty() { "" } else { " LSP: " };
+            let count = self
+                .diagnostics()
+                .map_or(0, |diagnostics| diagnostics.items.len());
+            let problems = match count {
+                0 => String::new(),
+                1 => " | 1 diagnostic".into(),
+                n => format!(" | {n} diagnostics"),
+            };
             status_line(
                 s,
                 format_args!(
-                    "[🔥 BLAZE] {name}{flag} {} {}{lsp}{code}",
+                    "[🔥 BLAZE] {name}{flag} {} {}{lsp}{code}{problems}",
                     self.status, self.ssh_status
                 ),
                 right,

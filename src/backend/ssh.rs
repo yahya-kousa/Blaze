@@ -192,7 +192,10 @@ chmod 700 "$t" || exit 1
     Ok(stream)
 }
 
-async fn send_frame(stream: &mut ChannelStream<client::Msg>, request: Req) -> io::Result<()> {
+async fn send_frame(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    request: Req,
+) -> io::Result<()> {
     let bytes = protocol::encode(&request)?;
     stream
         .write_all(&(bytes.len() as u32).to_le_bytes())
@@ -200,7 +203,7 @@ async fn send_frame(stream: &mut ChannelStream<client::Msg>, request: Req) -> io
     stream.write_all(&bytes).await?;
     stream.flush().await
 }
-async fn read_frame(stream: &mut ChannelStream<client::Msg>) -> io::Result<Res> {
+async fn read_frame(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Res> {
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;
     let mut frame = vec![0; protocol::frame_size(header)?];
@@ -208,22 +211,20 @@ async fn read_frame(stream: &mut ChannelStream<client::Msg>) -> io::Result<Res> 
     protocol::decode(&frame)
 }
 
-pub(crate) struct LspChannel {
-    // Keep the verified SSH session alive while this channel is in use.
-    _session: Arc<client::Handle<Verifier>>,
-    stream: Option<ChannelStream<client::Msg>>,
+pub(crate) struct LspReader(tokio::io::ReadHalf<ChannelStream<client::Msg>>);
+pub(crate) struct LspWriter {
+    session: Arc<client::Handle<Verifier>>,
+    stream: Option<tokio::io::WriteHalf<ChannelStream<client::Msg>>>,
 }
-impl LspChannel {
-    fn stream_mut(&mut self) -> io::Result<&mut ChannelStream<client::Msg>> {
-        self.stream
-            .as_mut()
-            .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
-    }
+impl LspWriter {
     pub async fn send(&mut self, json_rpc: Vec<u8>) -> io::Result<()> {
-        send_frame(self.stream_mut()?, Req::LspRawMessage { json_rpc }).await
+        let stream = self.stream.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        send_frame(stream, Req::LspRawMessage { json_rpc }).await
     }
+}
+impl LspReader {
     pub async fn receive(&mut self) -> io::Result<Vec<u8>> {
-        match read_frame(self.stream_mut()?).await? {
+        match read_frame(&mut self.0).await? {
             Res::LspRawMessage { json_rpc } => Ok(json_rpc),
             response => Err(io::Error::other(format!(
                 "language server proxy: {response:?}"
@@ -232,12 +233,12 @@ impl LspChannel {
     }
 }
 
-impl Drop for LspChannel {
+impl Drop for LspWriter {
     fn drop(&mut self) {
         if let (Some(mut stream), Ok(runtime)) =
             (self.stream.take(), tokio::runtime::Handle::try_current())
         {
-            let session = self._session.clone();
+            let session = self.session.clone();
             runtime.spawn(async move {
                 let _ = timeout(Duration::from_secs(1), stream.shutdown()).await;
                 drop(session);
@@ -776,7 +777,7 @@ impl Remote {
         &self,
         language_id: String,
         root_uri: String,
-    ) -> io::Result<LspChannel> {
+    ) -> io::Result<(LspReader, LspWriter)> {
         let mut stream = daemon_stream(&self.session).await?;
         send_frame(
             &mut stream,
@@ -803,10 +804,19 @@ impl Remote {
         )
         .await?;
         match read_frame(&mut stream).await? {
-            Res::LspStarted => Ok(LspChannel {
-                _session: self.session.clone(),
-                stream: Some(stream),
-            }),
+            Res::LspStarted => {
+                let (reader, writer) = tokio::io::split(stream);
+                Ok((
+                    LspReader(reader),
+                    LspWriter {
+                        session: self.session.clone(),
+                        stream: Some(writer),
+                    },
+                ))
+            }
+            Res::Error { message, .. } | Res::LspError { message } => {
+                Err(io::Error::other(message))
+            }
             response => Err(io::Error::other(format!(
                 "language server proxy: {response:?}"
             ))),

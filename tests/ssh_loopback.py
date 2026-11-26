@@ -38,7 +38,11 @@ def daemon_fixture(binary, directory):
     assert "blaze --daemon" in os.environ["SSH_ORIGINAL_COMMAND"]
     sys.stdout.buffer.write(b"I")
     sys.stdout.buffer.flush()
-    with subprocess.Popen([binary, "--daemon"], stdin=subprocess.PIPE) as daemon:
+    env = dict(os.environ)
+    lsp_bin = directory / "lsp-bin"
+    if lsp_bin.is_dir():
+        env["PATH"] = str(lsp_bin) + os.pathsep + env["PATH"]
+    with subprocess.Popen([binary, "--daemon"], stdin=subprocess.PIPE, env=env) as daemon:
         source = sys.stdin.buffer
         while header := source.read(4):
             data = source.read(int.from_bytes(header, "little"))
@@ -361,6 +365,29 @@ def check(directory, binary, latency=False):
                 send(b"\t\x13")
                 eventually(lambda: source.read_text().endswith("r.member"))
                 send(b"\x11"); assert p.wait(timeout=5) == 0
+        lsp_bin = directory / "lsp-bin"
+        lsp_bin.mkdir()
+        mock = lsp_bin / "rust-analyzer"
+        fixture = Path(__file__).with_name("lsp_features_server.py")
+        mock.write_text(f"#!{sys.executable}\n" + fixture.read_text().split("\n", 1)[1])
+        mock.chmod(0o700)
+        source = browse / "tools.rs"
+        source.write_text("fn   main() { }\n")
+        target = browse / "target file.rs"
+        target.write_text("DEFINITION_BUFFER\n🔥 symbol\n")
+        with editor(binary, f"ssh://testhost{source}", env) as (p, wait, send):
+            wait(b"1 diagnostic")
+            send(b"\x1b[19~"); wait(b"fixture warning")
+            send(b"\r\x1bOP"); wait(b"Hover documentation")
+            send(b"\x1b"); wait(b"BLAZE] tools.rs")
+            send(b"\x1b[21~"); wait(b"Formatted")
+            send(b"\x13")
+            eventually(lambda: source.read_text() == "fn main() {}\n")
+            wait(b"Saved")
+            send(b"\x1b[24~"); wait(b"DEFINITION_BUFFER")
+            send(b"!\x13")
+            eventually(lambda: target.read_text() == "DEFINITION_BUFFER\n🔥 !symbol\n")
+            send(b"\x11"); assert p.wait(timeout=5) == 0
         # Exercise automatic upload with an isolated command search path.
         (directory / "upload-mode").touch()
         with editor(binary, uri, env) as (p, wait, send):

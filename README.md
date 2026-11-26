@@ -47,6 +47,10 @@ Open multiple files in tabs in the current local or SSH workspace. Each tab keep
 | Ctrl+Space | Request suggestions on demand |
 | Up / Down, Tab, Esc | Navigate, accept, or dismiss suggestions |
 | F5 | Retry starting the language server |
+| F1 | Show documentation for the symbol at the cursor |
+| F8 | List diagnostics for the current buffer |
+| F10 | Format the current buffer |
+| F12 | Go to the symbol’s definition |
 
 Blaze integrates with the system clipboard through macOS's `pbcopy` and `pbpaste`, `wl-clipboard` on Wayland, or `xclip` on X11. Without a clipboard helper, Ctrl+C and Ctrl+V work within the Blaze session. Terminal paste also works.
 
@@ -67,6 +71,10 @@ Blaze uses a compatible `blaze` already on the remote `PATH`, or it uploads a te
 ### Code editing
 
 Tree-sitter highlights Rust, C, C++, and Python. Completion uses `rust-analyzer`, `clangd`, or `pyright-langserver` on the machine holding the file and falls back to words in the buffer. Suggestions appear after a brief typing pause. Files above 8 MiB skip syntax highlighting and files above 4 MiB skip language-server integration. The remote RPC frame limit is 128 MiB.
+
+Hover, go-to-definition, formatting, and diagnostics use the same local or SSH language server when it supports those features. Use **Up/Down** to read hover documentation or select a diagnostic, **Enter** to jump to the selected diagnostic, and **Esc** to return to editing. Formatting is one undoable edit. Go-to-definition opens the first returned file location in a tab.
+
+For Rust files, run `rust-analyzer --version` to verify the language server is on the PATH Blaze uses. Install it on the SSH host when editing remotely. Press **F5** in Blaze after installing it. [rust-analyzer installation](https://rust-analyzer.github.io/book/rust_analyzer_binary.html)
 
 ## Architecture
 

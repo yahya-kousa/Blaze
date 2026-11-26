@@ -41,6 +41,8 @@ pub enum Reply {
         highlight: Option<crate::syntax::Highlight>,
     },
     Completed(crate::lsp::CompletionResult),
+    LspAction(crate::lsp::ActionResult),
+    Diagnostics(crate::lsp::Diagnostics),
     Directory(io::Result<DirectoryListing>),
     PathDirectory(u64, io::Result<DirectoryListing>),
     SshPassword {

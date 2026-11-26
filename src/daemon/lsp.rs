@@ -49,7 +49,8 @@ impl Proxy {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn()
+            .map_err(|error| crate::lsp::launch_error(cmd.as_std().get_program(), error))?;
         let mut stdin = child
             .stdin
             .take()

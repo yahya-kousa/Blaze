@@ -1,5 +1,23 @@
 use std::io;
 
+pub(crate) fn parse_file_uri(uri: &str) -> io::Result<std::path::PathBuf> {
+    let path = uri
+        .strip_prefix("file://")
+        .map(|path| path.strip_prefix("localhost").unwrap_or(path))
+        .filter(|path| path.starts_with('/'))
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "expected an absolute file URI")
+        })?;
+    let decoded = decode_path(path)?;
+    if decoded.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid file URI",
+        ));
+    }
+    Ok(decoded.into())
+}
+
 pub(crate) fn decode_path(path: &str) -> io::Result<String> {
     let mut bytes = Vec::with_capacity(path.len());
     let mut input = path.bytes();

@@ -1,4 +1,6 @@
+mod features;
 mod local_complete;
+pub use features::{Action, ActionResult, Diagnostic, Diagnostics, Output};
 pub mod rpc;
 
 use crate::{backend::Reply, buffer::Snapshot, syntax::Grammar};
@@ -24,10 +26,21 @@ pub enum CompletionTrigger {
     Sync,
     Automatic,
     Manual,
+    Action(Action),
 }
 
 pub fn identifier_character(ch: char) -> bool {
     ch == '_' || ch.is_alphanumeric()
+}
+
+pub(crate) fn launch_error(program: &std::ffi::OsStr, error: io::Error) -> io::Error {
+    let program = program.to_string_lossy();
+    let message = if error.kind() == io::ErrorKind::NotFound {
+        format!("{program} not found on PATH")
+    } else {
+        format!("Could not start {program}: {error}")
+    };
+    io::Error::new(error.kind(), message)
 }
 
 pub struct CompletionResult {
@@ -48,30 +61,76 @@ pub struct Request {
     pub trigger: CompletionTrigger,
 }
 
-enum Transport {
+enum Writer {
     Local {
         _child: Child,
-        reader: Box<dyn AsyncBufRead + Unpin + Send>,
         writer: Box<dyn AsyncWrite + Unpin + Send>,
     },
-    Remote(crate::backend::ssh::LspChannel),
+    Remote(crate::backend::ssh::LspWriter),
 }
+enum Reader {
+    Local(Box<dyn AsyncBufRead + Unpin + Send>),
+    Remote(crate::backend::ssh::LspReader),
+}
+
+struct Transport {
+    writer: Writer,
+    messages: mpsc::Receiver<io::Result<Value>>,
+    reader_task: tokio::task::JoinHandle<()>,
+    uri: String,
+    diagnostics: Option<Value>,
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
 impl Transport {
-    async fn write(&mut self, value: Value) -> io::Result<()> {
-        let bytes = serde_json::to_vec(&value)?;
-        match self {
-            Self::Local { writer, .. } => rpc::write_message(writer, &bytes).await,
-            Self::Remote(channel) => channel.send(bytes).await,
+    fn new(uri: String, writer: Writer, mut reader: Reader) -> Self {
+        let (send, messages) = mpsc::channel(4);
+        // Keep framing in a dedicated reader. Selecting between new requests
+        // and notifications must never cancel a partially read frame.
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let result = match &mut reader {
+                    Reader::Local(reader) => match rpc::read_message(reader).await {
+                        Ok(Some(message)) => Ok(message),
+                        Ok(None) => Err(io::ErrorKind::UnexpectedEof.into()),
+                        Err(error) => Err(error),
+                    },
+                    Reader::Remote(reader) => reader.receive().await,
+                }
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(Into::into));
+                let failed = result.is_err();
+                if send.send(result).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            writer,
+            messages,
+            reader_task,
+            uri,
+            diagnostics: None,
         }
     }
+
+    async fn write(&mut self, value: Value) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&value)?;
+        match &mut self.writer {
+            Writer::Local { writer, .. } => rpc::write_message(writer, &bytes).await,
+            Writer::Remote(channel) => channel.send(bytes).await,
+        }
+    }
+
     async fn read(&mut self) -> io::Result<Value> {
-        let message = match self {
-            Self::Local { reader, .. } => rpc::read_message(reader)
-                .await?
-                .ok_or(io::ErrorKind::UnexpectedEof.into()),
-            Self::Remote(channel) => channel.receive().await,
-        }?;
-        Ok(serde_json::from_slice(&message)?)
+        self.messages
+            .recv()
+            .await
+            .ok_or(io::ErrorKind::UnexpectedEof)?
     }
     async fn call(&mut self, id: u64, method: &str, params: Value) -> io::Result<Value> {
         self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
@@ -79,29 +138,42 @@ impl Transport {
         loop {
             let value = self.read().await?;
             if value.get("id") == Some(&json!(id)) && value.get("method").is_none() {
-                return value
-                    .get("result")
-                    .cloned()
-                    .ok_or_else(|| io::Error::other("language server request failed"));
+                return value.get("result").cloned().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        value["error"]["message"]
+                            .as_str()
+                            .unwrap_or("Language server request failed"),
+                    )
+                });
             }
-            if let (Some(request_id), Some(method)) =
-                (value.get("id"), value.get("method").and_then(Value::as_str))
-            {
-                let reply = match method {
-                    "workspace/configuration" => {
-                        json!({"jsonrpc":"2.0","id":request_id,"result":vec![Value::Null;value["params"]["items"].as_array().map_or(0,Vec::len)]})
-                    }
-                    "window/workDoneProgress/create" | "client/registerCapability" => {
-                        json!({"jsonrpc":"2.0","id":request_id,"result":null})
-                    }
-                    _ => {
-                        json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"Method not supported"}})
-                    }
-                };
-                self.write(reply).await?;
-            }
+            self.handle_message(value).await?;
         }
     }
+
+    async fn handle_message(&mut self, value: Value) -> io::Result<()> {
+        let method = value.get("method").and_then(Value::as_str);
+        if let (Some(request_id), Some(method)) = (value.get("id"), method) {
+            let reply = match method {
+                "workspace/configuration" => {
+                    json!({"jsonrpc":"2.0","id":request_id,"result":vec![Value::Null;value["params"]["items"].as_array().map_or(0,Vec::len)]})
+                }
+                "window/workDoneProgress/create" | "client/registerCapability" => {
+                    json!({"jsonrpc":"2.0","id":request_id,"result":null})
+                }
+                _ => {
+                    json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"Method not supported"}})
+                }
+            };
+            self.write(reply).await?;
+        } else if method == Some("textDocument/publishDiagnostics")
+            && value["params"]["uri"].as_str() == Some(&self.uri)
+        {
+            self.diagnostics = value.get("params").cloned();
+        }
+        Ok(())
+    }
+
     async fn notify(&mut self, method: &str, params: Value) -> io::Result<()> {
         self.write(json!({"jsonrpc":"2.0","method":method,"params":params}))
             .await
@@ -139,7 +211,8 @@ impl Session {
         let uri = crate::uri::file_uri(&path);
         let root = crate::uri::file_uri(root);
         let mut transport = if let Some(remote) = remote {
-            Transport::Remote(remote.start_lsp(language.into(), root.clone()).await?)
+            let (reader, writer) = remote.start_lsp(language.into(), root.clone()).await?;
+            Transport::new(uri.clone(), Writer::Remote(writer), Reader::Remote(reader))
         } else {
             let mut child = Command::new(program)
                 .args(args)
@@ -148,7 +221,8 @@ impl Session {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
-                .spawn()?;
+                .spawn()
+                .map_err(|error| launch_error(program.as_ref(), error))?;
             let reader = Box::new(BufReader::new(
                 child
                     .stdout
@@ -161,13 +235,16 @@ impl Session {
                     .take()
                     .ok_or_else(|| io::Error::other("LSP stdin unavailable"))?,
             );
-            Transport::Local {
-                _child: child,
-                reader,
-                writer,
-            }
+            Transport::new(
+                uri.clone(),
+                Writer::Local {
+                    _child: child,
+                    writer,
+                },
+                Reader::Local(reader),
+            )
         };
-        let init=transport.call(1,"initialize",json!({"processId":null,"rootUri":root,"capabilities":{"general":{"positionEncodings":["utf-16"]}}})).await?;
+        let init=transport.call(1,"initialize",json!({"processId":null,"rootUri":root,"capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"publishDiagnostics":{"versionSupport":true},"definition":{"linkSupport":true},"hover":{"contentFormat":["plaintext","markdown"]}}}})).await?;
         let sync = &init["capabilities"]["textDocumentSync"];
         let incremental = sync.as_u64().or_else(|| sync["change"].as_u64()) == Some(2);
         transport.notify("initialized", json!({})).await?;
@@ -263,6 +340,34 @@ impl Session {
             .take(40)
             .collect())
     }
+
+    async fn action(
+        &mut self,
+        action: Action,
+        request: &Request,
+    ) -> io::Result<Result<Output, String>> {
+        self.id += 1;
+        let (method, params) = action.request(&self.uri, request);
+        let response = self.transport.call(self.id, method, params).await?;
+        Ok(action.result(&response, request))
+    }
+
+    async fn publish_diagnostics(&mut self, session: u64, out: &mpsc::Sender<Reply>) {
+        if let Some(items) = self
+            .transport
+            .diagnostics
+            .take()
+            .and_then(|params| features::diagnostics(&params, &self.doc))
+        {
+            let _ = out
+                .send(Reply::Diagnostics(Diagnostics {
+                    session,
+                    version: self.doc.version,
+                    items,
+                }))
+                .await;
+        }
+    }
 }
 fn position(doc: &Snapshot, offset: usize) -> Value {
     let (line, character) = doc.utf16_position(offset);
@@ -285,9 +390,39 @@ pub(crate) async fn complete_loop(
     out: mpsc::Sender<Reply>,
 ) {
     let grammar = path.as_deref().and_then(Grammar::for_path);
-    let mut session = None;
+    let mut session: Option<Session> = None;
     let mut tried = false;
-    while requests.changed().await.is_ok() {
+    let mut startup_failure = None;
+    let mut active_epoch = 0;
+    loop {
+        let changed = if let Some(server) = &mut session {
+            tokio::select! {
+                changed = requests.changed() => changed,
+                message = server.transport.read() => {
+                    let alive = if let Ok(value) = message {
+                        matches!(timeout(Duration::from_secs(4), server.transport.handle_message(value)).await, Ok(Ok(())))
+                    } else {
+                        false
+                    };
+                    if alive {
+                        server.publish_diagnostics(active_epoch, &out).await;
+                    } else {
+                        let version = server.doc.version;
+                        session = None;
+                        let _ = out.send(Reply::Completed(CompletionResult {
+                            session: active_epoch, generation: 0, version, cursor: 0,
+                            items: Vec::new(), server: None, trigger: CompletionTrigger::Sync,
+                        })).await;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            requests.changed().await
+        };
+        if changed.is_err() {
+            return;
+        }
         // Wait for a brief pause in typing. A newer request replaces the pending
         // snapshot, and an explicit request can bypass the wait.
         loop {
@@ -309,42 +444,79 @@ pub(crate) async fn complete_loop(
         let Some(req) = requests.borrow_and_update().clone() else {
             continue;
         };
-        let complete = req.trigger != CompletionTrigger::Sync;
+        active_epoch = req.session;
+        let action = if let CompletionTrigger::Action(action) = req.trigger {
+            Some(action)
+        } else {
+            None
+        };
+        let complete = matches!(
+            req.trigger,
+            CompletionTrigger::Automatic | CompletionTrigger::Manual
+        );
         if req.doc.rope.len_bytes() > MAX_DOCUMENT_BYTES {
             session = None;
+            tried = false;
+            startup_failure = Some("Language server disabled for files over 4 MiB".into());
+        } else if !tried {
             tried = true;
-        }
-
-        let range = local_complete::prefix(&req.doc.rope, req.cursor);
-        if !tried {
-            tried = true;
+            startup_failure = None;
             if let (Some(grammar), Some(path)) =
                 (grammar, path.as_ref().filter(|_| local || remote.is_some()))
             {
-                session = timeout(
+                match timeout(
                     Duration::from_secs(8),
                     Session::start(grammar, path, &req.doc, remote.as_ref()),
                 )
                 .await
-                .ok()
-                .and_then(Result::ok);
+                {
+                    Ok(Ok(started)) => session = Some(started),
+                    Ok(Err(error)) => startup_failure = Some(error.to_string()),
+                    Err(_) => {
+                        startup_failure = Some(format!("{} startup timed out", grammar.server().1))
+                    }
+                }
             }
         }
+        let range = local_complete::prefix(&req.doc.rope, req.cursor);
         let mut items = Vec::new();
+        let mut action_output = None;
         if let Some(s) = &mut session {
             match timeout(Duration::from_secs(4), async {
                 s.sync(&req.doc).await?;
-                if complete {
-                    s.complete(&req, range.clone()).await
-                } else {
-                    Ok(Vec::new())
+                if let Some(action) = action {
+                    action_output = Some(s.action(action, &req).await?);
+                } else if complete {
+                    items = s.complete(&req, range.clone()).await?;
                 }
+                Ok::<(), io::Error>(())
             })
             .await
             {
-                Ok(Ok(result)) => items = result,
+                Ok(Ok(())) => s.publish_diagnostics(active_epoch, &out).await,
+                Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+                    s.publish_diagnostics(active_epoch, &out).await;
+                    action_output = Some(Err(error.to_string()));
+                }
                 _ => session = None,
             }
+        }
+        if action.is_some()
+            && out
+                .send(Reply::LspAction(ActionResult {
+                    session: req.session,
+                    generation: req.generation,
+                    version: req.doc.version,
+                    result: action_output.unwrap_or_else(|| {
+                        Err(startup_failure
+                            .clone()
+                            .unwrap_or_else(|| "Language server unavailable".into()))
+                    }),
+                }))
+                .await
+                .is_err()
+        {
+            return;
         }
         if complete && items.is_empty() {
             let doc = req.doc.rope.clone();
@@ -370,7 +542,11 @@ pub(crate) async fn complete_loop(
                 cursor: req.cursor,
                 items,
                 server,
-                trigger: req.trigger,
+                trigger: if action.is_some() {
+                    CompletionTrigger::Sync
+                } else {
+                    req.trigger
+                },
             }))
             .await
             .is_err()

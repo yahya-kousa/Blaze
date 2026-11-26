@@ -2,6 +2,7 @@
 import fcntl
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -11,6 +12,7 @@ import sys
 import termios
 import time
 import tempfile
+import unicodedata
 from pathlib import Path
 
 
@@ -27,6 +29,42 @@ def read_until(master, marker, complete_frame=False):
         assert left > 0 and select.select([master], [], [], left)[0], (marker, data[-120:])
         data.extend(os.read(master, 65536))
     return data
+
+
+class TerminalGrid:
+    """Reassemble screen text when ANSI diffs split an assertion's marker."""
+    ansi = re.compile(r"\x1b\[([?0-9;]*)([A-Za-z])|([^\x1b]+)")
+    frame_end = b"\x1b[?2026l"
+
+    def __init__(self, master):
+        self.master = master
+        self.pending = bytearray()
+        self.grid = [[" "] * 80 for _ in range(24)]
+
+    def wait(self, marker):
+        deadline = time.monotonic() + 5
+        while True:
+            while self.frame_end not in self.pending:
+                left = deadline - time.monotonic()
+                assert left > 0 and select.select([self.master], [], [], left)[0], (
+                    marker, "".join(self.grid[-1])
+                )
+                self.pending.extend(os.read(self.master, 65536))
+            end = self.pending.index(self.frame_end) + len(self.frame_end)
+            frame = self.pending[:end].decode(errors="replace")
+            del self.pending[:end]
+            x = y = 0
+            for params, op, text in self.ansi.findall(frame):
+                if op == "H":
+                    row, col = map(int, params.split(";"))
+                    x, y = col - 1, row - 1
+                elif text:
+                    for ch in text:
+                        if 0 <= x < 80 and 0 <= y < 24:
+                            self.grid[y][x] = ch
+                        x += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+            if any(marker in "".join(row) for row in self.grid):
+                return
 
 
 def wait_for_file(path):
@@ -153,6 +191,37 @@ def check(mode, path=None, env=None):
             os.write(master, b"\x01\x16\x13")
             read_until(master, b"Saved", complete_frame=True)
             assert path.read_text() == "external\n"
+            os.write(master, b"\x11")
+        elif mode == "lsp_missing":
+            screen = TerminalGrid(master)
+            screen.wait("offline")
+            os.write(master, b"\x1b[24~")
+            screen.wait("rust-analyzer not found on PATH")
+            os.write(master, b"\x11")
+        elif mode == "lsp_features":
+            screen = TerminalGrid(master)
+            screen.wait("1 diagnostic")
+            os.write(master, b"\x1b[19~")  # F8
+            screen.wait("fixture warning")
+            os.write(master, b"\r\x1bOP")  # Jump to the diagnostic, then F1
+            screen.wait("Hover documentation")
+            os.write(master, b"\x1b")
+            screen.wait("BLAZE")
+            os.write(master, b"\x1b[21~")  # F10
+            screen.wait("Formatted")
+            os.write(master, b"\x1a\x13")  # Formatting is one undo step
+            screen.wait("Saved")
+            assert path.read_text() == "fn   main() { }\n"
+            os.write(master, b"\x19")
+            screen.wait("fn main() {}")
+            os.write(master, b"\x13")
+            screen.wait("Saved")
+            assert path.read_text() == "fn main() {}\n"
+            os.write(master, b"\x1b[24~")  # F12
+            screen.wait("DEFINITION_BUFFER")
+            os.write(master, b"!\x13")
+            screen.wait("Saved")
+            assert path.with_name("target file.rs").read_text() == "DEFINITION_BUFFER\n🔥 !symbol\n"
             os.write(master, b"\x11")
         elif mode == "lsp_fault":
             read_until(master, b"rust-analyzer", complete_frame=True)
@@ -318,6 +387,19 @@ with tempfile.TemporaryDirectory() as directory:
     env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"],
                BLAZE_LSP_TEST_DIR=directory)
     check("lsp_fault", path, env)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "tools.rs"
+    path.write_text("fn   main() { }\n")
+    path.with_name("target file.rs").write_text("DEFINITION_BUFFER\n🔥 symbol\n")
+    check("lsp_missing", path, dict(os.environ, PATH=directory))
+    server = Path(directory) / "rust-analyzer"
+    fixture = Path(__file__).with_name("lsp_features_server.py")
+    server.write_text(f"#!{sys.executable}\n" + fixture.read_text().split("\n", 1)[1])
+    server.chmod(0o700)
+    env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"])
+    check("lsp_features", path, env)
 
 
 with tempfile.TemporaryDirectory() as directory:
