@@ -1,0 +1,99 @@
+# Blaze
+
+Blaze is a Rust terminal editor for local files and SSH hosts. It keeps editing and rendering on the client, sends edit deltas when saving remotely, and offers syntax highlighting and autocomplete while you type.
+
+## Build and run
+
+Use a recent stable Rust toolchain and a C compiler for the Tree-sitter grammars.
+
+```sh
+cargo build --release --locked
+target/release/blaze notes.txt
+target/release/blaze 'ssh://user@host/home/user/project/'
+```
+
+Omit the path for a new local buffer. SSH URLs accept a host, optional port, and optional absolute path. A directory starts the remote browser. In the browser, use the arrow keys to select an entry, **Enter** to open it, **Backspace** to go up, and **n** to name a new file. The file is created on the first save.
+
+| Key | Action |
+|---|---|
+| Ctrl+S | Save |
+| Ctrl+Q | Quit with a prompt for unsaved changes |
+| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+F | Search forward. Enter and Shift+Enter move between matches |
+| Ctrl+G | Go to a line |
+| Shift + arrow keys | Extend selection |
+| Ctrl+O | Open the current file’s directory during an SSH session |
+| Ctrl+E | Save an emergency local copy of the remote buffer |
+| Ctrl+Space | Request suggestions on demand |
+| Up / Down, Tab, Esc | Navigate, accept, or dismiss suggestions |
+| F5 | Retry starting the language server |
+
+### Remote setup
+
+The client verifies host keys against `known_hosts` using the local OpenSSH `ssh-keygen`. For a new host, compare the displayed SHA-256 fingerprint with a trusted value before accepting it. Authentication can use an SSH agent, an identity file, or the password prompt.
+
+Blaze uses a compatible `blaze` already on the remote `PATH`, or it uploads a temporary copy when the local and remote platform match. Automatic upload supports x86-64 and ARM64 on Linux and macOS and requires compatible system libraries and a writable, executable temporary directory. For a different platform, place a compatible build on the remote `PATH`. Unsaved edits remain in the local buffer during a disconnect. Use **Ctrl+E** to write a recovery copy while offline.
+
+### Code editing
+
+Tree-sitter highlights Rust, C, C++, and Python. Completion uses `rust-analyzer`, `clangd`, or `pyright-langserver` on the machine holding the file and falls back to words in the buffer. Suggestions appear after a brief typing pause. Files above 8 MiB skip syntax highlighting and files above 4 MiB skip language-server integration. The remote RPC frame limit is 128 MiB.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Input[Terminal input] --> App[Editor and Ropey buffer]
+    App --> Render[ANSI cell diff renderer]
+    Render --> Terminal[Terminal]
+    App -->|Versioned snapshots| Worker[Background workers]
+    Worker --> Syntax[Tree-sitter and language server]
+    Worker --> Files[Local atomic saves]
+    Worker -->|Framed RPC over SSH| Daemon[Remote Blaze daemon]
+    Daemon --> RemoteFiles[Remote files and language server]
+```
+
+The renderer redraws changed cells in synchronized batches. The editor passes versioned rope snapshots to background workers for search, highlighting, completion, and storage. The client drops stale completion responses. Local and remote saves check the current file against the expected content digest and use atomic replacement. After reconnecting, Blaze can resend a snapshot to restore its delta baseline.
+
+## Benchmarks
+
+The [benchmark harness](scripts/benchmark_editors.py) opens the same plain-text file in each editor in an 80×24 Linux pseudo-terminal. The startup metric measures a fresh process to visible file text with ordinary OS caching. The key metric measures from sending one byte to receiving the visible edit. Output size includes the rest of that repaint up to a 20 ms quiet interval. RSS is sampled after startup from Linux `/proc`. The timing includes PTY and harness overhead. Local results use 8 launches and 25 measured keystrokes per launch. SSH results use 25 keys in one session per editor.
+
+For SSH, Blaze renders locally. The other editors run on the remote side of OpenSSH with a remote PTY. The harness adds 75 ms of loopback delay in each direction. It reports Blaze’s application-level save request size before SSH encryption and framing. An editor running entirely on the remote host does its save on that host.
+
+These sample results were recorded on Linux x86-64 with an Intel Core i7-1355U, Blaze 0.1.0, GNU nano 9.3, micro 2.0.15, and Neovim 0.11.5.
+
+| Editor | First paint p50 (ms) | Key p50 (µs) | Key p99 (µs) | PTY bytes/key (mean) | RSS p50 (MiB) |
+|---|---:|---:|---:|---:|---:|
+| Blaze | 9.08 | 396.1 | 960.5 | 89.2 | 5.3 |
+| nano | 5.59 | 238.3 | 454.6 | 21.1 | 4.3 |
+| micro | 28.56 | 1521.2 | 2366.4 | 161.0 | 24.5 |
+| Neovim | 14.34 | 570.6 | 1361.4 | 46.0 | 9.3 |
+
+| Editor over 150 ms RTT | Key p50 (ms) | Key p99 (ms) |
+|---|---:|---:|
+| Blaze | 0.391 | 0.649 |
+| nano | 168.623 | 173.800 |
+| micro | 169.651 | 277.756 |
+| Neovim | 156.246 | 171.821 |
+
+Blaze sent a 1,297-byte delta request. The equivalent full snapshot request would encode to 6,113 bytes (78.8% reduction).
+The sample contains 25 inserts and 24 backspaces, so the save request includes that edit sequence.
+
+```sh
+python3 scripts/benchmark_editors.py
+python3 scripts/benchmark_editors.py --ssh
+cargo bench --locked --bench render_bench --bench search_bench --bench rpc_bench
+```
+
+Put `nano`, `micro`, and `nvim` on `PATH` for the full comparison. The SSH run needs the OpenSSH client, server, and key generator. It creates temporary loopback listeners, keys, and editor configurations.
+
+## Verification
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+python3 tests/terminal_pty.py target/release/blaze --stress
+python3 tests/ssh_loopback.py target/release/blaze
+```
+
+The PTY tests cover terminal recovery, stale completion responses, and language-server failure. The SSH fixture covers host-key verification, authentication, remote saves, disconnect recovery, browser actions, and temporary daemon upload.
