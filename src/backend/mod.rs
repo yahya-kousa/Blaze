@@ -4,13 +4,36 @@ pub mod ssh;
 use crate::buffer::{search, Snapshot};
 use local::{Loaded, SaveResult, Stamp};
 use std::{
-    io,
+    ffi::OsString,
+    fs, io,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot};
+
+pub struct DirectoryListing {
+    pub path: PathBuf,
+    pub entries: Vec<(OsString, bool)>,
+}
+
+pub fn list_directory(path: &Path) -> io::Result<DirectoryListing> {
+    let path = fs::canonicalize(path)?;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let directory = kind.is_dir()
+            || (kind.is_symlink() && fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir()));
+        entries.push((entry.file_name(), directory));
+        if entries.len() > 100_000 {
+            return Err(io::Error::other("Directory has too many entries"));
+        }
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(DirectoryListing { path, entries })
+}
 
 pub enum Reply {
     Highlighted {
@@ -18,7 +41,8 @@ pub enum Reply {
         highlight: Option<crate::syntax::Highlight>,
     },
     Completed(crate::lsp::CompletionResult),
-    Directory(io::Result<(String, Vec<crate::daemon::protocol::DirectoryEntry>)>),
+    Directory(io::Result<DirectoryListing>),
+    PathDirectory(u64, io::Result<DirectoryListing>),
     SshPassword {
         account: String,
         answer: oneshot::Sender<String>,
@@ -47,21 +71,28 @@ pub enum Reply {
 pub struct Worker {
     pub rx: mpsc::Receiver<Reply>,
     tx: mpsc::Sender<Reply>,
-    runtime: Runtime,
+    runtime: Arc<Runtime>,
+    ssh: Option<tokio::task::JoinHandle<()>>,
     search: Arc<Mutex<search::Search>>,
 }
 impl Worker {
     pub fn new() -> io::Result<Self> {
         let (tx, rx) = mpsc::channel(8);
         Ok(Self {
-            runtime: Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()?,
+            runtime: Arc::new(
+                Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?,
+            ),
+            ssh: None,
             tx,
             rx,
             search: Default::default(),
         })
+    }
+    pub fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.runtime.spawn(task);
     }
     fn run(&self, task: impl FnOnce() -> Reply + Send + 'static) {
         let tx = self.tx.clone();
@@ -103,8 +134,54 @@ impl Worker {
         ));
         sender
     }
-    pub fn connect(&self, uri: String) {
-        self.runtime.spawn(ssh::run(uri, self.tx.clone()));
+    pub fn fork(&self) -> Self {
+        let (tx, rx) = mpsc::channel(8);
+        Self {
+            rx,
+            tx,
+            runtime: self.runtime.clone(),
+            search: Default::default(),
+            ssh: None,
+        }
+    }
+    pub fn connect(&mut self, uri: String) {
+        self.ssh = Some(self.runtime.spawn(ssh::run(uri, self.tx.clone())));
+    }
+    pub fn browse(&self, path: PathBuf) {
+        self.run(move || Reply::Directory(list_directory(&path)));
+    }
+    pub fn path_directory(&self, id: u64, path: PathBuf) {
+        self.run(move || Reply::PathDirectory(id, list_directory(&path)));
+    }
+    pub fn open_path(&self, path: PathBuf) {
+        self.run(move || match fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => Reply::Directory(list_directory(&path)),
+            _ => Reply::Loaded(local::load(&path)),
+        });
+    }
+    pub fn open_new(&self, path: PathBuf) {
+        self.run(move || {
+            Reply::Loaded((|| {
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "File already exists",
+                        ))
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                let file = local::load(&path)?;
+                if file.stamp.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "File already exists",
+                    ));
+                }
+                Ok(file)
+            })())
+        });
     }
     pub fn recover(&self, path: PathBuf, doc: Snapshot) {
         self.run(move || {
@@ -152,5 +229,13 @@ impl Worker {
                 .ok()
                 .and_then(|mut scratch| scratch.find(&doc.rope, &query, from, backward)),
         })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(ssh) = self.ssh.take() {
+            ssh.abort();
+        }
     }
 }

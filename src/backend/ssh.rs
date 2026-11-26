@@ -1,7 +1,7 @@
 mod host;
 use super::{
     local::{Loaded, SaveResult, Stamp},
-    Reply,
+    DirectoryListing, Reply,
 };
 use crate::{
     buffer::{ByteDelta, Snapshot},
@@ -456,13 +456,18 @@ fn stamp(sha256: [u8; 32], mtime: u64) -> Stamp {
 }
 
 pub(super) enum Command {
-    Reload,
-    Browse(String),
+    Reload(String),
+    Browse {
+        path: String,
+        completion: Option<u64>,
+    },
+    OpenPath(String),
     Open {
         path: String,
         new_only: bool,
     },
     Save {
+        path: String,
         doc: Snapshot,
         deltas: Option<Vec<ByteDelta>>,
         expected: Option<Stamp>,
@@ -491,7 +496,7 @@ pub(super) async fn run(uri: String, ui: mpsc::Sender<Reply>) {
             let latency = start.elapsed().as_millis();
             let initial = match conn
                 .rpc(Req::ListDirectory {
-                    path: cfg.path.clone(),
+                    path: selected_path.clone(),
                 })
                 .await?
             {
@@ -516,7 +521,7 @@ pub(super) async fn run(uri: String, ui: mpsc::Sender<Reply>) {
             Err(e) => {
                 let permanent = e.kind() == io::ErrorKind::PermissionDenied;
                 let _ = ui
-                    .send(Reply::Disconnected(format!("SSH: {e} | Ctrl+E local copy")))
+                    .send(Reply::Disconnected(format!("SSH: {e} | Ctrl+R local copy")))
                     .await;
                 if permanent {
                     return;
@@ -526,8 +531,10 @@ pub(super) async fn run(uri: String, ui: mpsc::Sender<Reply>) {
             }
         };
         pinned = Some(pin);
-        let mut current_path = selected_path.clone();
-        let mut mirror_stamp = loaded.as_ref().and_then(|f| f.stamp.clone());
+        let mut mirrors = std::collections::HashMap::new();
+        if let Some(file) = &loaded {
+            mirrors.insert(selected_path.clone(), (file.stamp.clone(), reconnect));
+        }
         if !reconnect {
             if let Some(file) = loaded {
                 if ui.send(Reply::Loaded(Ok(file))).await.is_err() {
@@ -535,12 +542,15 @@ pub(super) async fn run(uri: String, ui: mpsc::Sender<Reply>) {
                 }
             }
             if let Some(dir) = initial {
-                if ui.send(Reply::Directory(Ok(dir))).await.is_err() {
+                if ui
+                    .send(Reply::Directory(Ok(listing(dir.0, dir.1))))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
         }
-        let mut full = reconnect;
         let (sender, mut commands) = mpsc::channel(2);
         if ui
             .send(Reply::Connected(
@@ -563,34 +573,67 @@ pub(super) async fn run(uri: String, ui: mpsc::Sender<Reply>) {
                 }
             };
             match cmd {
-                Command::Browse(path) => {
+                Command::Browse { path, completion } => {
                     let result = match conn.rpc(Req::ListDirectory { path }).await {
-                        Ok(Res::Directory { path, entries }) => Ok((path, entries)),
+                        Ok(Res::Directory { path, entries }) => Ok(listing(path, entries)),
                         Ok(Res::Error { message, .. }) => Err(io::Error::other(message)),
                         Ok(_) => Err(invalid("unexpected directory response")),
                         Err(e) => Err(e),
                     };
-                    if ui.send(Reply::Directory(result)).await.is_err() {
+                    let reply = match completion {
+                        Some(id) => Reply::PathDirectory(id, result),
+                        None => Reply::Directory(result),
+                    };
+                    if ui.send(reply).await.is_err() {
                         return;
                     }
                 }
-                Command::Open { path, new_only } => {
+                cmd @ (Command::Open { .. } | Command::OpenPath(_)) => {
+                    let (path, new_only, inspect) = match cmd {
+                        Command::Open { path, new_only } => (path, new_only, false),
+                        Command::OpenPath(path) => (path, false, true),
+                        _ => unreachable!(),
+                    };
+                    if inspect {
+                        match conn.rpc(Req::ListDirectory { path: path.clone() }).await {
+                            Ok(Res::Directory { path, entries }) => {
+                                if ui
+                                    .send(Reply::Directory(Ok(listing(path, entries))))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                continue;
+                            }
+                            Ok(Res::Error { .. }) => {}
+                            Ok(_) | Err(_) => {
+                                if ui
+                                    .send(Reply::Loaded(Err(io::Error::other(
+                                        "Unable to inspect the remote path",
+                                    ))))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                break "path request failed".into();
+                            }
+                        }
+                    }
                     let result = conn.open(&path, new_only).await;
                     if let Ok(file) = &result {
-                        current_path = path;
-                        selected_path = current_path.clone();
-                        mirror_stamp = file.stamp.clone();
-                        full = false;
+                        selected_path = path.clone();
+                        mirrors.insert(path, (file.stamp.clone(), false));
                     }
                     if ui.send(Reply::Loaded(result)).await.is_err() {
                         return;
                     }
                 }
-                Command::Reload => {
-                    let res = conn.open(&current_path, false).await;
+                Command::Reload(path) => {
+                    let res = conn.open(&path, false).await;
                     if let Ok(f) = &res {
-                        mirror_stamp = f.stamp.clone();
-                        full = false;
+                        mirrors.insert(path, (f.stamp.clone(), false));
                     }
                     let failed = res.is_err();
                     if ui.send(Reply::Loaded(res)).await.is_err() {
@@ -601,22 +644,30 @@ pub(super) async fn run(uri: String, ui: mpsc::Sender<Reply>) {
                     }
                 }
                 Command::Save {
+                    path,
                     doc,
                     deltas,
                     expected,
                     force,
                 } => {
-                    // A reopened daemon has a fresh mirror. Preserve the original
-                    // timestamp check even if another writer restored identical bytes.
-                    let result = if !force && expected != mirror_stamp {
-                        Ok(SaveResult::Conflict)
-                    } else {
-                        conn.save(&current_path, &doc, deltas, expected, force, full)
-                            .await
-                    };
+                    let result = async {
+                        let (mirror_stamp, full) = match mirrors.get(&path) {
+                            Some((stamp, full)) => (stamp.clone(), *full),
+                            None => {
+                                let stamp = conn.open(&path, false).await?.stamp;
+                                mirrors.insert(path.clone(), (stamp.clone(), true));
+                                (stamp, true)
+                            }
+                        };
+                        // Compare the full stamp even if a restarted daemon found identical bytes.
+                        if !force && expected != mirror_stamp {
+                            return Ok(SaveResult::Conflict);
+                        }
+                        conn.save(&path, &doc, deltas, expected, force, full).await
+                    }
+                    .await;
                     if let Ok(SaveResult::Saved(stamp)) = &result {
-                        mirror_stamp = Some(stamp.clone());
-                        full = false;
+                        mirrors.insert(path, (Some(stamp.clone()), false));
                     }
                     let failed = result
                         .as_ref()
@@ -642,7 +693,7 @@ pub(super) async fn run(uri: String, ui: mpsc::Sender<Reply>) {
         };
         if ui
             .send(Reply::Disconnected(format!(
-                "SSH: reconnecting ({failure}) | Ctrl+E local copy"
+                "SSH: reconnecting ({failure}) | Ctrl+R local copy"
             )))
             .await
             .is_err()
@@ -650,6 +701,16 @@ pub(super) async fn run(uri: String, ui: mpsc::Sender<Reply>) {
             return;
         }
         sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn listing(path: String, entries: Vec<protocol::DirectoryEntry>) -> DirectoryListing {
+    DirectoryListing {
+        path: PathBuf::from(path),
+        entries: entries
+            .into_iter()
+            .map(|entry| (entry.name.into(), entry.directory))
+            .collect(),
     }
 }
 
@@ -700,22 +761,36 @@ impl Remote {
         }
     }
     pub fn browse(&self, path: String) -> io::Result<()> {
-        self.send(Command::Browse(path))
+        self.send(Command::Browse {
+            path,
+            completion: None,
+        })
+    }
+    pub fn path_directory(&self, id: u64, path: String) -> io::Result<()> {
+        self.send(Command::Browse {
+            path,
+            completion: Some(id),
+        })
     }
     pub fn open(&self, path: String, new_only: bool) -> io::Result<()> {
         self.send(Command::Open { path, new_only })
     }
-    pub fn reload(&self) -> io::Result<()> {
-        self.send(Command::Reload)
+    pub fn open_path(&self, path: String) -> io::Result<()> {
+        self.send(Command::OpenPath(path))
+    }
+    pub fn reload(&self, path: String) -> io::Result<()> {
+        self.send(Command::Reload(path))
     }
     pub fn save(
         &self,
+        path: String,
         doc: Snapshot,
         deltas: Option<Vec<ByteDelta>>,
         expected: Option<Stamp>,
         force: bool,
     ) -> io::Result<()> {
         self.send(Command::Save {
+            path,
             doc,
             deltas,
             expected,
@@ -725,7 +800,7 @@ impl Remote {
     fn send(&self, cmd: Command) -> io::Result<()> {
         self.commands
             .try_send(cmd)
-            .map_err(|_| io::Error::other("SSH unavailable; Ctrl+E saves a local copy"))
+            .map_err(|_| io::Error::other("SSH unavailable; Ctrl+R saves a local copy"))
     }
 }
 

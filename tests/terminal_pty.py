@@ -53,7 +53,90 @@ def check(mode, path=None, env=None):
     child = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave,
                              preexec_fn=acquire_terminal, env=env)
     try:
-        if mode == "lsp_fault":
+        if mode == "workspace":
+            read_until(master, b"three", complete_frame=True)
+            os.write(master, b"\x1b[1;5C\x1b[1;5CX\x1b[1;5DY\x13")
+            read_until(master, b"Saved", complete_frame=True)
+            assert path.read_text() == "one two YXthree"
+            os.write(master, b"\x1b[F\x1b[127;5u\x13")  # Ctrl+Backspace via CSI u
+            read_until(master, b"Saved", complete_frame=True)
+            assert path.read_text() == "one two "
+            os.write(master, b"\x1a\x08\x13")  # Undo and repeat with legacy Ctrl+Backspace
+            read_until(master, b"Saved", complete_frame=True)
+            assert path.read_text() == "one two "
+            os.write(master, b"\x01CLEARED\x13")
+            read_until(master, b"Saved", complete_frame=True)
+            assert path.read_text() == "CLEARED"
+            project = path.parent / "project"
+            os.write(master, b"\x10PROJ")
+            read_until(master, b"project/", complete_frame=True)
+            os.write(master, b"\t")
+            read_until(master, b"nested/", complete_frame=True)
+            os.write(master, b"\r")
+            read_until(master, b"Esc editor", complete_frame=True)
+            os.write(master, b"\r")
+            read_until(master, b"entry.txt", complete_frame=True)
+            os.write(master, b"\r")
+            read_until(master, b"XYZJKLMN", complete_frame=True)
+            os.write(master, b"\x1b[101;6u")  # Ctrl+Shift+E with keyboard enhancement
+            read_until(master, b"XYZJKLMN", complete_frame=True)
+            os.write(master, b"\x1bOQ")  # F2 reopens the sidebar
+            read_until(master, b"entry.txt", complete_frame=True)
+            os.write(master, b"\x05")
+            read_until(master, b"BLAZE", complete_frame=True)
+            os.write(master, b"\x05")
+            read_until(master, b"Esc editor", complete_frame=True)
+            os.write(master, b"\x05Z\x13")
+            read_until(master, b"Saved", complete_frame=True)
+            assert (project / "nested" / "entry.txt").read_text() == "ZXYZJKLMN"
+            os.write(master, b"\x11")
+        elif mode == "tabs":
+            second = path.with_name("Second.txt")
+            third = path.with_name("Third.txt")
+            read_until(master, b"ALPHA_BUFFER", complete_frame=True)
+            os.write(master, b"x\x10seCO")
+            read_until(master, b"Second.txt", complete_frame=True)
+            os.write(master, b"\t\r")
+            read_until(master, b"BRAVO_BUFFER", complete_frame=True)
+            os.write(master, b"y\x1b[49;5u")  # Ctrl+1 via the enhanced keyboard protocol
+            read_until(master, b"xALPHA", complete_frame=True)
+            os.write(master, b"Z\x1a\x17")  # Undo in this tab, then Ctrl+W
+            read_until(master, b"Close tab with unsaved changes?", complete_frame=True)
+            os.write(master, b"c\x1b[50;5u\x17")
+            read_until(master, b"Close tab with unsaved changes?", complete_frame=True)
+            os.write(master, b"s")
+            read_until(master, b"xALPHA", complete_frame=True)
+            assert path.read_text() == "ALPHA_BUFFER"
+            assert second.read_text() == "yBRAVO_BUFFER"
+            os.write(master, b"\x10thi")
+            read_until(master, b"Third.txt", complete_frame=True)
+            os.write(master, b"\t\r")
+            read_until(master, b"CHARLIE_BUFFER", complete_frame=True)
+            os.write(master, b"t\x11")
+            read_until(master, b"Unsaved changes:", complete_frame=True)
+            os.write(master, b"s")
+        elif mode == "clipboard":
+            read_until(master, b"three", complete_frame=True)
+            os.write(master, b"\x1b[1;6C\x1b[1;6C\x03\x1b[F|\x16\x13")
+            read_until(master, b"Saved", complete_frame=True)
+            assert path.read_text() == "one two three|one two "
+            os.write(master, b"\x1b[H\x1b[1;5C\x1b[1;5C\x1b[1;6D\x03\x1b[F\x03\x16\x13")
+            read_until(master, b"Saved", complete_frame=True)
+            assert path.read_text() == "one two three|one two two "
+            os.write(master, b"\x11")
+        elif mode == "system_clipboard":
+            read_until(master, b"three", complete_frame=True)
+            os.write(master, b"\x1b[1;6C\x03\x1b[F\x16\x13")
+            read_until(master, b"Saved", complete_frame=True)
+            clipboard = path.parent / "clipboard"
+            assert clipboard.read_text() == "one "
+            assert path.read_text() == "one two threeone "
+            clipboard.write_text("external\n")
+            os.write(master, b"\x01\x16\x13")
+            read_until(master, b"Saved", complete_frame=True)
+            assert path.read_text() == "external\n"
+            os.write(master, b"\x11")
+        elif mode == "lsp_fault":
             read_until(master, b"rust-analyzer", complete_frame=True)
             os.write(master, b"\x072\r\x1b[Fm")
             wait_for_file(path.parent / "pending")
@@ -144,6 +227,9 @@ def check(mode, path=None, env=None):
         data = read_until(master, b"\x1b[?1049l")
         assert b"\x1b[?2004l\x1b[?25h" in data
         assert (child.wait(timeout=5) != 0) == (mode == "panic")
+        if mode == "tabs":
+            assert path.read_text() == "xALPHA_BUFFER"
+            assert third.read_text() == "tCHARLIE_BUFFER"
         assert termios.tcgetattr(slave) == initial
     finally:
         if child.poll() is None:
@@ -214,3 +300,40 @@ with tempfile.TemporaryDirectory() as directory:
     env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"],
                BLAZE_LSP_TEST_DIR=directory)
     check("lsp_fault", path, env)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    path = root / "movement.txt"
+    path.write_text("one two three")
+    nested = root / "project" / "nested"
+    nested.mkdir(parents=True)
+    (nested / "entry.txt").write_text("XYZJKLMN")
+    check("workspace", path)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    path = root / "First.txt"
+    path.write_text("ALPHA_BUFFER")
+    (root / "Second.txt").write_text("BRAVO_BUFFER")
+    (root / "Third.txt").write_text("CHARLIE_BUFFER")
+    check("tabs", path)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "clipboard.txt"
+    path.write_text("one two three")
+    env = dict(os.environ, PATH=directory)
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    check("clipboard", path, env)
+
+    path.write_text("one two three")
+    env.update(WAYLAND_DISPLAY="blaze-test", BLAZE_TEST_CLIPBOARD=str(path.parent / "clipboard"))
+    commands = ("pbcopy", "pbpaste") if sys.platform == "darwin" else ("wl-copy", "wl-paste")
+    for name, redirect in zip(commands, ('>"$BLAZE_TEST_CLIPBOARD"', '<"$BLAZE_TEST_CLIPBOARD"')):
+        helper = path.parent / name
+        helper.write_text(f"#!/bin/sh\n/bin/cat {redirect}\n")
+        helper.chmod(0o700)
+    check("system_clipboard", path, env)

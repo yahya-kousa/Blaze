@@ -270,7 +270,7 @@ def check(directory, binary, latency=False):
             assert remote.read_text() == "external"
             send(b"o"); eventually(lambda: remote.read_text() == "XYoriginal")
             server.drop(); wait(b"reconnecting")
-            send(b"Z\x05"); wait(b"Local copy path")
+            send(b"Z\x12"); wait(b"Local copy path")
             send(os.fsencode(copy) + b"\r")
             eventually(lambda: copy.exists() and copy.read_text() == "XYZoriginal")
             server.active = True
@@ -284,18 +284,53 @@ def check(directory, binary, latency=False):
             print(f"  IdentityFile {directory}/identity", file=f)
         with editor(binary, uri, env) as (p, wait, send):
             wait(b"XYZoriginal"); send(b"\x11"); assert p.wait(timeout=5) == 0
+        # Connect from an existing local buffer, then return to a local path.
+        local = directory / "local.txt"
+        local.write_text("LOCALWORK")
+        with editor(binary, str(local), env) as (p, wait, send):
+            wait(b"LOCALWORK")
+            send(b"X\x0b" + os.fsencode(f"testhost{remote}") + b"\r")
+            wait(b"Switch with unsaved changes")
+            send(b"s")
+            wait(b"XYZoriginal")
+            assert local.read_text() == "XLOCALWORK"
+            send(b"\x10" + os.fsencode(f"file://{local.parent}/loc"))
+            wait(b"local.txt")
+            send(b"\t\r")
+            wait(b"XLOCALWORK")
+            send(b"\x11"); assert p.wait(timeout=5) == 0
         # Start in a directory, open a file, and navigate back to the browser.
         browse = directory / "browse"
         browse.mkdir()
         (browse / "child").mkdir()
         (browse / "child" / "item.txt").write_text("inside")
+        (browse / "child" / "other file.txt").write_text("REMOTE PATH WITH SPACES")
+        (browse / "child" / "unopened.txt").write_text("existing")
         with editor(binary, f"ssh://testhost{browse}", env) as (p, wait, send):
-            wait(b"child/"); send(b"\r")
-            wait(b"item.txt"); send(b"\r")
+            wait(b"child/")
+            send(b"\x10CHI\t")
+            wait(b"other file.txt")
+            send(b"\x1b[B\t\r")
+            wait(b"REMOTE PATH WITH SPACES")
+            send(b"\x10child/IT\t\r")
             wait(b"inside"); send(b"Z\x13")
             eventually(lambda: (browse / "child" / "item.txt").read_text() == "Zinside")
+            wait(b"Saved")
+            send(b"\x1b[49;5u")
+            wait(b"REMOTE PATH WITH SPACES")
+            server.drop(); wait(b"reconnecting")
+            send(b"U")
+            server.active = True
+            wait(b"127.0.0.1")
+            send(b"\x13")
+            eventually(lambda: (browse / "child" / "other file.txt").read_text() == "UREMOTE PATH WITH SPACES")
+            assert (browse / "child" / "item.txt").read_text() == "Zinside"
+            wait(b"Saved")
+            send(b"\x1b[50;5u")
+            wait(b"Zinside")
             send(b"\x0f"); wait(b"n new")
-            send(b"nitem.txt\r"); wait(b"File already exists")
+            send(b"nitem.txt\r"); wait(b"File already open")
+            send(b"nunopened.txt\r"); wait(b"File already exists")
             send(b"nnew.txt\r"); wait(b"BLAZE] new.txt")
             created = browse / "child" / "new.txt"
             assert not created.exists()

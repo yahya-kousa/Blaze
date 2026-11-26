@@ -394,7 +394,7 @@ blaze/
 
   * Configure `russh` `keepalive_interval` (e.g., 15s) and `keepalive_max` (3).
 
-  * If the SSH channel drops mid-session: keep the local `Buffer` completely intact, update status bar to `[SSH: RECONNECTING...]`, attempt transparent reconnect + daemon respawn (falling back to `SavePayload::FullBytes` on next save), and if the user tries to save while offline, offer an **emergency local save** (`Ctrl+E`) so zero keystrokes are ever lost.
+  * If the SSH channel drops mid-session: keep the local `Buffer` completely intact, update status bar to `[SSH: RECONNECTING...]`, attempt transparent reconnect + daemon respawn (falling back to `SavePayload::FullBytes` on next save), and if the user tries to save while offline, offer an **emergency local save** (`Ctrl+R`) so zero keystrokes are ever lost.
 
 ### Subsystem G: Incremental Viewport-Only Syntax Highlighting (`src/syntax/mod.rs`)
 

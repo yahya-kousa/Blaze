@@ -1,6 +1,8 @@
+use crate::browser::Browser;
+use crate::clipboard::Clipboard;
 use blaze::{
     backend::{
-        local::{SaveResult, Stamp},
+        local::{Loaded, SaveResult, Stamp},
         Reply, Worker,
     },
     buffer::{Buffer, Cursor},
@@ -9,7 +11,13 @@ use blaze::{
     render::{compose, screen::Screen, status_line},
 };
 use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+mod path_completion;
+use path_completion::{PathAction, PathCompletion};
 
 #[derive(PartialEq)]
 enum Prompt {
@@ -18,11 +26,43 @@ enum Prompt {
     Line,
     Path,
     Quit,
+    Close,
     Conflict,
     HostKey,
     Recovery,
     Browser,
     NewFile,
+    Open,
+    Ssh,
+    Switch,
+}
+#[derive(PartialEq)]
+enum Target {
+    Local(PathBuf),
+    Remote(String),
+    Ssh(String),
+}
+struct Opening {
+    worker: Worker,
+    remote: bool,
+}
+enum Finish {
+    Close,
+    Quit,
+    Switch(Target),
+}
+#[derive(Default)]
+struct Document {
+    editor: Editor,
+    path: Option<PathBuf>,
+    stamp: Option<Stamp>,
+    saved_state: u64,
+    full_save: bool,
+}
+impl Document {
+    fn dirty(&self) -> bool {
+        self.editor.buffer.doc.state != self.saved_state
+    }
 }
 #[derive(Default)]
 struct CodeTools {
@@ -61,20 +101,22 @@ struct PasswordPrompt {
 }
 
 pub struct App {
-    pub editor: Editor,
+    document: Document,
+    tabs: Vec<Document>,
+    tab: usize,
+    clipboard: Clipboard,
+    clipboard_document: u64,
     code: CodeTools,
     worker: Worker,
-    path: Option<PathBuf>,
     save_as: Option<PathBuf>,
-    stamp: Option<Stamp>,
-    saved_state: u64,
     prompt: Prompt,
     input: String,
+    paths: PathCompletion,
     status: String,
     welcome: bool,
     loading: bool,
     saving: bool,
-    quit_after_save: bool,
+    finish: Option<Finish>,
     generation: u64,
     searching: bool,
     pending_search: Option<(usize, bool)>,
@@ -85,17 +127,16 @@ pub struct App {
     host_answer: Option<tokio::sync::oneshot::Sender<bool>>,
     fingerprint: String,
     password: Option<PasswordPrompt>,
-    full_save: bool,
-    directory: String,
-    entries: Vec<blaze::daemon::protocol::DirectoryEntry>,
-    selected: usize,
-    directory_top: usize,
-    has_file: bool,
+    browser: Browser,
+    opening: Option<Opening>,
+    new_file_directory: Option<PathBuf>,
+    opening_in_app: bool,
+    reloading: bool,
     pub quit: bool,
 }
 impl App {
     pub fn new(path: Option<PathBuf>) -> io::Result<Self> {
-        let worker = Worker::new()?;
+        let mut worker = Worker::new()?;
         let loading = path.is_some();
         let remote_uri = path
             .as_ref()
@@ -105,18 +146,20 @@ impl App {
         if let Some(uri) = remote_uri {
             worker.connect(uri.to_owned());
         } else if let Some(p) = &path {
-            worker.load(p.clone());
+            worker.open_path(p.clone());
         }
         Ok(Self {
-            editor: Editor::default(),
+            document: Document::default(),
+            tabs: Vec::new(),
+            tab: 0,
+            clipboard: Clipboard::new(),
+            clipboard_document: 0,
             code: CodeTools::default(),
             worker,
-            path,
-            stamp: None,
             save_as: None,
-            saved_state: 0,
             prompt: Prompt::None,
             input: String::new(),
+            paths: PathCompletion::default(),
             status: if loading {
                 "Loading…".into()
             } else {
@@ -125,7 +168,7 @@ impl App {
             welcome: !loading,
             loading,
             saving: false,
-            quit_after_save: false,
+            finish: None,
             generation: 0,
             searching: false,
             pending_search: None,
@@ -136,24 +179,407 @@ impl App {
             host_answer: None,
             fingerprint: String::new(),
             password: None,
-            full_save: false,
-            directory: String::new(),
-            entries: Vec::new(),
-            selected: 0,
-            directory_top: 0,
-            has_file: false,
+            browser: Browser::default(),
+            opening: None,
+            new_file_directory: None,
+            opening_in_app: false,
+            reloading: false,
             quit: false,
         })
     }
+    fn working_directory(&self) -> &Path {
+        self.browser
+            .root
+            .as_deref()
+            .or_else(|| self.document.path.as_deref().and_then(Path::parent))
+            .unwrap_or_else(|| Path::new(if self.remote_file { "/" } else { "." }))
+    }
+
+    fn browse(&mut self, path: PathBuf) {
+        let result = if self.remote_file {
+            self.connection
+                .as_ref()
+                .ok_or_else(|| io::Error::other("SSH offline"))
+                .and_then(|connection| connection.browse(path.to_string_lossy().into_owned()))
+        } else {
+            self.worker.browse(path);
+            Ok(())
+        };
+        match result {
+            Ok(()) => self.loading = true,
+            Err(e) => {
+                self.status = e.to_string();
+                self.browser.expanding = None;
+            }
+        }
+    }
+
+    fn begin_open(&mut self, target: Target) {
+        self.opening_in_app = true;
+        self.loading = true;
+        self.prompt = Prompt::None;
+        self.status = "Opening…".into();
+        match target {
+            Target::Local(path) if !self.remote_file => self.worker.open_path(path),
+            Target::Remote(path) => {
+                let result = self
+                    .connection
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("SSH offline"))
+                    .and_then(|connection| connection.open_path(path));
+                if let Err(e) = result {
+                    self.loading = false;
+                    self.status = e.to_string();
+                }
+            }
+            target => {
+                let mut worker = self.worker.fork();
+                let remote = match target {
+                    Target::Local(path) => {
+                        worker.open_path(path);
+                        false
+                    }
+                    Target::Ssh(uri) => {
+                        worker.connect(uri);
+                        true
+                    }
+                    Target::Remote(_) => unreachable!(),
+                };
+                self.opening = Some(Opening { worker, remote });
+            }
+        }
+    }
+
+    fn request_open(&mut self, target: Target) {
+        if self.saving || self.loading {
+            self.status = "Wait for the save to finish".into();
+        } else if matches!(target, Target::Ssh(_))
+            || self.remote_file && matches!(target, Target::Local(_))
+        {
+            self.request_finish(Finish::Switch(target));
+        } else {
+            let path = match &target {
+                Target::Local(path) => path.as_path(),
+                Target::Remote(path) => Path::new(path),
+                Target::Ssh(_) => unreachable!(),
+            };
+            if let Some(index) = self.find_tab(path) {
+                self.switch_tab(index);
+                return;
+            }
+            self.begin_open(target);
+        }
+    }
+
+    fn parse_target(&self, input: &str) -> Target {
+        if input.starts_with("ssh://") {
+            return Target::Ssh(input.into());
+        }
+        if let Some(path) = input.strip_prefix("file://") {
+            return Target::Local(PathBuf::from(path));
+        }
+        if self.remote_file {
+            return Target::Remote(
+                self.working_directory()
+                    .join(input)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        if let Some(rest) = input.strip_prefix("~/") {
+            if let Some(home) = std::env::var_os("HOME") {
+                return Target::Local(PathBuf::from(home).join(rest));
+            }
+        }
+        Target::Local(self.working_directory().join(input))
+    }
+
+    fn open_finder(&mut self) {
+        self.paths.reset();
+        self.paths.return_to_tree = self.prompt == Prompt::Browser;
+        self.input.clear();
+        self.status.clear();
+        self.prompt = Prompt::Open;
+        self.refresh_paths();
+    }
+
+    fn refresh_paths(&mut self) {
+        let Some((parent, prefix)) = PathCompletion::split(&self.input) else {
+            self.paths.clear_choices();
+            return;
+        };
+        let target = self.parse_target(match parent {
+            "" => ".",
+            "file://" => "file://.",
+            parent => parent,
+        });
+        if self.paths.filter(&target, prefix) {
+            if let Some(action) = self.paths.pending_action.take() {
+                let completed = self.paths.apply(&mut self.input);
+                if matches!(action, PathAction::Open) && !self.input.is_empty() {
+                    self.request_open(self.parse_target(&self.input));
+                } else if completed {
+                    self.refresh_paths();
+                }
+            }
+            return;
+        }
+        if self.paths.request.is_some() {
+            return;
+        }
+        self.paths.next_id += 1;
+        let id = self.paths.next_id;
+        match &target {
+            Target::Local(path) => self.worker.path_directory(id, path.clone()),
+            Target::Remote(path) => {
+                if self
+                    .connection
+                    .as_ref()
+                    .is_none_or(|connection| connection.path_directory(id, path.clone()).is_err())
+                {
+                    self.paths.clear_choices();
+                    self.paths.pending_action = None;
+                    return;
+                }
+            }
+            Target::Ssh(_) => return,
+        }
+        self.paths.request = Some((id, target));
+    }
+
+    fn select_file(&mut self, path: PathBuf, new: bool) {
+        if let Some(index) = self.find_tab(&path) {
+            if new {
+                self.status = "File already open".into();
+            } else {
+                self.switch_tab(index);
+            }
+            return;
+        }
+        self.opening_in_app = true;
+        if self.remote_file {
+            let result = self
+                .connection
+                .as_ref()
+                .ok_or_else(|| io::Error::other("SSH offline"))
+                .and_then(|c| c.open(path.to_string_lossy().into_owned(), new));
+            match result {
+                Ok(()) => self.loading = true,
+                Err(e) => self.status = e.to_string(),
+            }
+        } else {
+            if new {
+                self.worker.open_new(path);
+            } else {
+                self.worker.load(path);
+            }
+            self.loading = true;
+        }
+    }
+
+    fn document_changed(&mut self) {
+        self.document.editor.buffer.break_group();
+        self.code.restart();
+        self.code.document += 1;
+        self.code.grammar = self
+            .document
+            .path
+            .as_deref()
+            .filter(|_| !self.document.editor.read_only)
+            .and_then(blaze::syntax::Grammar::for_path);
+        self.code.syntax = Default::default();
+        self.code.syntax_request = None;
+        self.code.syntax_busy = None;
+        self.pending_search = None;
+        self.generation += 1;
+    }
+
+    fn documents(&self) -> impl Iterator<Item = &Document> {
+        let (before, after) = self.tabs.split_at(self.tab);
+        before
+            .iter()
+            .chain(std::iter::once(&self.document))
+            .chain(after)
+    }
+
+    fn find_tab(&self, path: &Path) -> Option<usize> {
+        self.documents()
+            .position(|doc| doc.path.as_deref() == Some(path))
+    }
+
+    fn switch_tab(&mut self, index: usize) {
+        if index > self.tabs.len() || self.loading || self.saving {
+            return;
+        }
+        if index != self.tab {
+            self.tabs
+                .insert(self.tab, std::mem::take(&mut self.document));
+            self.document = self.tabs.remove(index);
+            self.tab = index;
+            self.document_changed();
+        }
+        self.prompt = Prompt::None;
+        self.status.clear();
+        self.welcome = false;
+    }
+
+    fn open_tab(&mut self, file: Loaded) {
+        if !self.reloading {
+            if let Some(index) = self.find_tab(&file.path) {
+                self.switch_tab(index);
+                return;
+            }
+            if self.document.path.is_some() || self.dirty() {
+                self.tabs
+                    .insert(self.tab, std::mem::take(&mut self.document));
+                self.tab = self.tabs.len();
+            }
+        }
+        self.reloading = false;
+        let mut editor = Editor::default();
+        editor.buffer = Buffer::from_rope(file.rope);
+        editor.read_only = file.read_only;
+        self.document = Document {
+            editor,
+            path: Some(file.path),
+            stamp: file.stamp,
+            ..Document::default()
+        };
+        self.document_changed();
+        self.prompt = Prompt::None;
+        self.status.clear();
+        self.welcome = false;
+    }
+
+    fn close_tab(&mut self) {
+        self.document = if self.tabs.is_empty() {
+            Document::default()
+        } else {
+            self.tab = self.tab.min(self.tabs.len() - 1);
+            self.tabs.remove(self.tab)
+        };
+        self.document_changed();
+        self.prompt = if self.document.path.is_none() && !self.dirty() && self.browser.visible {
+            Prompt::Browser
+        } else {
+            Prompt::None
+        };
+        self.welcome = self.document.path.is_none() && !self.dirty() && !self.browser.visible;
+        self.status.clear();
+    }
+
+    fn ask_finish(&mut self, finish: Finish) {
+        self.prompt = match finish {
+            Finish::Close => Prompt::Close,
+            Finish::Quit => Prompt::Quit,
+            Finish::Switch(_) => Prompt::Switch,
+        };
+        self.finish = Some(finish);
+        self.status.clear();
+    }
+
+    fn request_finish(&mut self, finish: Finish) {
+        let dirty = if matches!(finish, Finish::Close) {
+            self.dirty()
+        } else {
+            self.documents().any(Document::dirty)
+        };
+        if dirty {
+            self.ask_finish(finish);
+        } else {
+            self.finish_now(finish);
+        }
+    }
+
+    fn finish_now(&mut self, finish: Finish) {
+        match finish {
+            Finish::Close => self.close_tab(),
+            Finish::Quit => self.quit = true,
+            Finish::Switch(target) => self.begin_open(target),
+        }
+    }
+
+    fn save_for_finish(&mut self, finish: Finish) {
+        if !matches!(finish, Finish::Close) && !self.dirty() {
+            let next = self.documents().position(Document::dirty);
+            if let Some(index) = next {
+                self.switch_tab(index);
+            }
+        }
+        if self.dirty() {
+            self.ask_finish(finish);
+            self.save(false);
+        } else {
+            self.finish_now(finish);
+        }
+    }
+
+    fn next_reply(&mut self) -> Option<Reply> {
+        if let Some(opening) = &mut self.opening {
+            if let Ok(reply) = opening.worker.rx.try_recv() {
+                match &reply {
+                    Reply::Loaded(Ok(_)) | Reply::Directory(Ok(_)) => {
+                        if let Some(opening) = self.opening.take() {
+                            self.worker = opening.worker;
+                            self.remote_file = opening.remote;
+                            self.connection = None;
+                            self.ssh_status.clear();
+                            self.browser = Browser::default();
+                            self.tabs.clear();
+                            self.tab = 0;
+                            self.document = Document::default();
+                            self.searching = false;
+                            self.document_changed();
+                        }
+                    }
+                    Reply::Loaded(Err(_)) | Reply::Directory(Err(_)) => {
+                        self.opening = None;
+                        self.prompt = Prompt::None;
+                    }
+                    _ => {}
+                }
+                return Some(reply);
+            }
+            // Process the new connection's prompts without consuming events
+            // from the previous session until this open succeeds or fails.
+            return None;
+        }
+        self.worker.rx.try_recv().ok()
+    }
+
+    fn toggle_browser(&mut self) {
+        if self.browser.visible {
+            self.browser.visible = false;
+            self.prompt = Prompt::None;
+        } else if self.browser.root.is_some() {
+            self.browser.visible = true;
+            self.prompt = Prompt::Browser;
+        } else {
+            self.browse(self.working_directory().to_owned());
+        }
+    }
+
+    fn focus_browser(&mut self) {
+        if self.prompt == Prompt::Browser {
+            if self.has_document() {
+                self.prompt = Prompt::None;
+            }
+        } else if self.browser.visible {
+            self.prompt = Prompt::Browser;
+        } else {
+            self.toggle_browser();
+        }
+    }
+
     fn request_code_tools(&mut self, trigger: CompletionTrigger) {
         let complete = trigger != CompletionTrigger::Sync;
-        if self.editor.read_only
+        if self.document.editor.read_only
             || self.loading
-            || (complete && !self.editor.buffer.cursor.selection().is_empty())
+            || (complete && !self.document.editor.buffer.cursor.selection().is_empty())
         {
             return;
         }
-        let version = self.editor.buffer.doc.version;
+        let version = self.document.editor.buffer.doc.version;
         if !complete
             && (self.code.grammar.is_none()
                 || self.code.synced_version == Some(version)
@@ -163,7 +589,7 @@ impl App {
         }
         let worker = self.code.completion.get_or_insert_with(|| {
             self.worker.completion_worker(
-                self.path.clone(),
+                self.document.path.clone(),
                 self.connection.clone(),
                 !self.remote_file,
             )
@@ -171,8 +597,8 @@ impl App {
         let request = blaze::lsp::Request {
             session: self.code.completion_session,
             generation: self.code.completion_id,
-            doc: self.editor.buffer.doc.clone(),
-            cursor: self.editor.buffer.cursor.pos,
+            doc: self.document.editor.buffer.doc.clone(),
+            cursor: self.document.editor.buffer.cursor.pos,
             trigger,
         };
         worker.send_replace(Some(request));
@@ -182,8 +608,8 @@ impl App {
         let Some(grammar) = self.code.grammar else {
             return;
         };
-        let doc = &self.editor.buffer.doc;
-        let top = self.editor.top();
+        let doc = &self.document.editor.buffer.doc;
+        let top = self.document.editor.top();
         let visible = top..(top + rows).min(doc.rope.len_lines());
         if self.code.syntax_busy.is_some()
             || visible.is_empty()
@@ -191,7 +617,7 @@ impl App {
         {
             return;
         }
-        if self.editor.highlight.as_ref().is_some_and(|h| {
+        if self.document.editor.highlight.as_ref().is_some_and(|h| {
             h.version == doc.version && h.lines.start <= visible.start && visible.end <= h.lines.end
         }) {
             return;
@@ -215,19 +641,30 @@ impl App {
             query,
         );
     }
-    fn draw_completion(&self, s: &mut Screen, cursor: (usize, usize)) {
+    fn draw_completion(
+        &self,
+        s: &mut Screen,
+        cursor: (usize, usize),
+        left_edge: usize,
+        top_edge: usize,
+    ) {
         use blaze::render::style::{Color, Modifiers, Style};
         let (w, h) = s.size();
-        let count = self.code.choices.len().min(6).min(h.saturating_sub(2));
-        if count == 0 || w < 4 {
+        let count = self
+            .code
+            .choices
+            .len()
+            .min(6)
+            .min(h.saturating_sub(2 + top_edge));
+        if count == 0 || w.saturating_sub(left_edge) < 4 {
             return;
         }
-        let width = w.min(36);
+        let width = (w - left_edge).min(36);
         let x = cursor.0.min(w - width);
         let y = if cursor.1 + count + 1 < h - 1 {
             cursor.1 + 1
         } else {
-            cursor.1.saturating_sub(count)
+            cursor.1.saturating_sub(count).max(top_edge)
         };
         let first = self.code.choice.saturating_sub(count - 1);
         for (i, item) in self.code.choices.iter().skip(first).take(count).enumerate() {
@@ -254,40 +691,48 @@ impl App {
         }
     }
     fn dirty(&self) -> bool {
-        self.editor.buffer.doc.state != self.saved_state
+        self.document.dirty()
+    }
+    fn has_document(&self) -> bool {
+        self.document.path.is_some() || self.dirty() || !self.tabs.is_empty()
     }
     fn save(&mut self, force: bool) {
-        if self.editor.read_only || self.loading || self.saving {
+        if self.remote_file && self.document.path.is_none() {
+            self.status = "Open a remote file before saving".into();
             return;
         }
-        let Some(path) = self.save_as.clone().or_else(|| self.path.clone()) else {
+        if self.document.editor.read_only || self.loading || self.saving {
+            return;
+        }
+        let Some(path) = self.save_as.clone().or_else(|| self.document.path.clone()) else {
             self.prompt = Prompt::Path;
             self.input.clear();
             return;
         };
         if self.remote_file {
             let Some(conn) = &self.connection else {
-                self.status = "Offline | Ctrl+E local copy".into();
+                self.status = "Offline | Ctrl+R local copy".into();
                 return;
             };
-            let changes = std::mem::take(&mut self.editor.buffer.deltas);
+            let changes = std::mem::take(&mut self.document.editor.buffer.deltas);
             if let Err(e) = conn.save(
-                self.editor.buffer.doc.clone(),
-                (!self.full_save).then_some(changes),
-                self.stamp.clone(),
+                path.to_string_lossy().into_owned(),
+                self.document.editor.buffer.doc.clone(),
+                (!self.document.full_save).then_some(changes),
+                self.document.stamp.clone(),
                 force,
             ) {
                 self.status = e.to_string();
-                self.full_save = true;
+                self.document.full_save = true;
                 return;
             }
         } else {
             self.worker.save(
                 path,
-                self.editor.buffer.doc.clone(),
-                self.stamp.clone(),
+                self.document.editor.buffer.doc.clone(),
+                self.document.stamp.clone(),
                 force,
-                self.editor.buffer.deltas.len(),
+                self.document.editor.buffer.deltas.len(),
             );
         }
         self.status = "Saving…".into();
@@ -306,7 +751,7 @@ impl App {
         if let Some((from, backward)) = self.pending_search.take() {
             self.searching = true;
             self.worker.search(
-                self.editor.buffer.doc.clone(),
+                self.document.editor.buffer.doc.clone(),
                 self.input.clone(),
                 from,
                 backward,
@@ -316,7 +761,7 @@ impl App {
     }
     pub fn poll(&mut self) -> io::Result<bool> {
         let mut redraw = false;
-        while let Ok(event) = self.worker.rx.try_recv() {
+        while let Some(event) = self.next_reply() {
             redraw = true;
             match event {
                 Reply::Highlighted {
@@ -327,19 +772,19 @@ impl App {
                         self.code.syntax_busy = None;
                     }
                     if generation == self.code.document {
-                        self.editor.highlight =
-                            highlight.filter(|h| h.version == self.editor.buffer.doc.version);
+                        self.document.editor.highlight = highlight
+                            .filter(|h| h.version == self.document.editor.buffer.doc.version);
                     }
                 }
                 Reply::Completed(result) => {
                     if result.session == self.code.completion_session
-                        && result.version == self.editor.buffer.doc.version
+                        && result.version == self.document.editor.buffer.doc.version
                     {
                         self.code.attempted = true;
                         self.code.server = result.server;
                         if result.trigger != CompletionTrigger::Sync
                             && result.generation == self.code.completion_id
-                            && result.cursor == self.editor.buffer.cursor.pos
+                            && result.cursor == self.document.editor.buffer.cursor.pos
                             && self.prompt == Prompt::None
                         {
                             self.code.choices = result.items;
@@ -355,16 +800,26 @@ impl App {
                 Reply::Directory(result) => {
                     self.loading = false;
                     match result {
-                        Ok((path, entries)) => {
-                            self.directory = path;
-                            self.entries = entries;
-                            self.selected = 0;
-                            self.directory_top = 0;
+                        Ok(listing) => {
+                            self.browser.load(listing);
                             self.prompt = Prompt::Browser;
                             self.status.clear();
                             self.welcome = false;
                         }
-                        Err(e) => self.status = e.to_string(),
+                        Err(e) => {
+                            self.browser.expanding = None;
+                            self.status = e.to_string();
+                        }
+                    }
+                }
+                Reply::PathDirectory(id, result) => {
+                    if let Some((_, target)) =
+                        self.paths.request.take_if(|(active, _)| *active == id)
+                    {
+                        if self.prompt == Prompt::Open {
+                            self.paths.set_entries(target, result.ok());
+                            self.refresh_paths();
+                        }
                     }
                 }
                 Reply::SshPassword { account, answer } => {
@@ -389,15 +844,30 @@ impl App {
                     self.ssh_status = status;
                     self.connection = Some(conn);
                     self.code.restart();
+                    if self.prompt == Prompt::Open {
+                        self.refresh_paths();
+                    }
                 }
                 Reply::Disconnected(status) => {
                     self.connection = None;
                     self.code.restart();
                     self.ssh_status = status;
                     self.saving = false;
-                    self.quit_after_save = false;
+                    self.finish = None;
+                    if matches!(self.prompt, Prompt::Close | Prompt::Quit | Prompt::Switch) {
+                        self.prompt = Prompt::None;
+                    }
                     self.loading = false;
-                    self.full_save = true;
+                    self.reloading = false;
+                    self.browser.expanding = None;
+                    self.document.full_save = true;
+                    if self.prompt == Prompt::Open
+                        && matches!(self.paths.request, Some((_, Target::Remote(_))))
+                    {
+                        self.paths.request = None;
+                        self.paths.pending_action = None;
+                        self.refresh_paths();
+                    }
                 }
                 Reply::Recovery(result) => {
                     self.status = match result {
@@ -407,31 +877,22 @@ impl App {
                 }
                 Reply::Loaded(result) => {
                     self.loading = false;
+                    let in_app = std::mem::take(&mut self.opening_in_app);
                     let file = match result {
                         Ok(f) => f,
-                        Err(e) if self.dirty() || self.prompt == Prompt::Browser => {
+                        Err(e)
+                            if in_app
+                                || self.reloading
+                                || self.dirty()
+                                || self.prompt == Prompt::Browser =>
+                        {
+                            self.reloading = false;
                             self.status = e.to_string();
                             continue;
                         }
                         Err(e) => return Err(e),
                     };
-                    self.has_file = true;
-                    self.prompt = Prompt::None;
-                    self.editor = Editor::default();
-                    self.editor.buffer = Buffer::from_rope(file.rope);
-                    self.editor.read_only = file.read_only;
-                    self.stamp = file.stamp;
-                    self.code.restart();
-                    self.code.document += 1;
-                    self.code.grammar = (!file.read_only)
-                        .then(|| blaze::syntax::Grammar::for_path(&file.path))
-                        .flatten();
-                    self.code.syntax = Default::default();
-                    self.code.syntax_request = None;
-                    self.path = Some(file.path);
-                    self.saved_state = 0;
-                    self.status.clear();
-                    self.welcome = false;
+                    self.open_tab(file);
                 }
                 Reply::Saved {
                     result,
@@ -442,32 +903,38 @@ impl App {
                     match result {
                         Ok(SaveResult::Saved(stamp)) => {
                             if let Some(p) = self.save_as.take() {
-                                self.code.restart();
-                                self.code.grammar = blaze::syntax::Grammar::for_path(&p);
-                                self.code.document += 1;
-                                self.code.syntax = Default::default();
-                                self.code.syntax_request = None;
-                                self.editor.highlight = None;
-                                self.path = Some(p);
+                                self.document.editor.highlight = None;
+                                self.document.path = Some(p);
+                                self.document_changed();
                             }
-                            self.stamp = Some(stamp);
-                            self.saved_state = state;
-                            self.full_save = false;
-                            self.editor.buffer.deltas.drain(..delta_count);
+                            if self.document.stamp.is_none() {
+                                if let Some(path) = self.document.path.as_deref() {
+                                    self.browser.add_file(path);
+                                }
+                            }
+                            self.document.stamp = Some(stamp);
+                            self.document.saved_state = state;
+                            self.document.full_save = false;
+                            self.document.editor.buffer.deltas.drain(..delta_count);
                             self.status = "Saved".into();
-                            self.quit = self.quit_after_save && !self.dirty();
-                            self.quit_after_save = false;
+                            if let Some(finish) = self.finish.take() {
+                                if self.dirty() {
+                                    self.ask_finish(finish);
+                                } else {
+                                    self.save_for_finish(finish);
+                                }
+                            }
                         }
                         Ok(SaveResult::Conflict) => {
-                            self.full_save = true;
+                            self.document.full_save = true;
                             self.prompt = Prompt::Conflict;
                             self.status.clear();
                         }
                         Err(e) => {
-                            self.full_save = true;
+                            self.document.full_save = true;
                             self.save_as = None;
                             self.status = e.to_string();
-                            self.quit_after_save = false;
+                            self.finish = None;
                         }
                     }
                 }
@@ -479,16 +946,16 @@ impl App {
                     self.searching = false;
                     if self.prompt == Prompt::Search
                         && generation == self.generation
-                        && version == self.editor.buffer.doc.version
+                        && version == self.document.editor.buffer.doc.version
                     {
                         if let Some(range) = hit {
-                            self.editor.buffer.cursor = Cursor {
+                            self.document.editor.buffer.cursor = Cursor {
                                 pos: range.start,
                                 anchor: Some(range.end),
                             };
                             self.status.clear();
                         } else {
-                            self.editor.buffer.cursor.anchor = None;
+                            self.document.editor.buffer.cursor.anchor = None;
                             self.status = "No match".into();
                         }
                     }
@@ -496,15 +963,28 @@ impl App {
                 }
             }
         }
+        if let Some(text) = self.clipboard.poll() {
+            if self.clipboard_document == self.code.document && self.prompt == Prompt::None {
+                self.paste(&text);
+                redraw = true;
+            }
+        }
         Ok(redraw)
+    }
+    pub fn clipboard_pending(&self) -> bool {
+        self.clipboard.pending()
     }
     fn close_prompt(&mut self) {
         self.save_as = None;
-        self.prompt = Prompt::None;
+        self.finish = None;
+        self.prompt = if self.prompt == Prompt::Open && self.paths.return_to_tree {
+            Prompt::Browser
+        } else {
+            Prompt::None
+        };
         self.status.clear();
         self.generation += 1;
         self.pending_search = None;
-        self.quit_after_save = false;
     }
     fn modal(&mut self, key: KeyEvent) {
         if self.prompt == Prompt::Browser {
@@ -514,59 +994,57 @@ impl App {
             match key.code {
                 K::Char('n') if !key.modifiers.intersects(M::CONTROL | M::ALT) => {
                     self.status.clear();
-                    if self.dirty() || self.saving {
+                    if self.saving {
                         self.status =
                             "Finish saving the current file before creating another".into();
                     } else {
+                        self.new_file_directory = Some(
+                            self.browser
+                                .selected()
+                                .and_then(|node| {
+                                    if node.directory {
+                                        Some(node.path.clone())
+                                    } else {
+                                        node.path.parent().map(Path::to_owned)
+                                    }
+                                })
+                                .unwrap_or_else(|| self.working_directory().to_owned()),
+                        );
                         self.input.clear();
                         self.prompt = Prompt::NewFile;
                     }
                 }
-                K::Up => self.selected = self.selected.saturating_sub(1),
+                K::Up => self.browser.selected = self.browser.selected.saturating_sub(1),
                 K::Down => {
-                    self.selected = (self.selected + 1).min(self.entries.len().saturating_sub(1))
+                    self.browser.selected =
+                        (self.browser.selected + 1).min(self.browser.nodes.len().saturating_sub(1))
                 }
-                K::Backspace | K::Left => {
-                    let parent = std::path::Path::new(&self.directory)
-                        .parent()
-                        .unwrap_or(std::path::Path::new("/"))
-                        .to_string_lossy()
-                        .into_owned();
-                    if let Some(c) = &self.connection {
-                        match c.browse(parent) {
-                            Ok(()) => self.loading = true,
-                            Err(e) => self.status = e.to_string(),
-                        }
+                K::Left => self.browser.left(),
+                K::Backspace if !key.modifiers.intersects(M::CONTROL | M::ALT) => {
+                    if let Some(parent) = self.browser.root.as_deref().and_then(Path::parent) {
+                        self.browse(parent.to_owned());
                     }
                 }
                 K::Enter | K::Right => {
-                    if let Some(entry) = self.entries.get(self.selected) {
-                        let path = std::path::Path::new(&self.directory)
-                            .join(&entry.name)
-                            .to_string_lossy()
-                            .into_owned();
-                        if let Some(c) = &self.connection {
-                            let result = if entry.directory {
-                                c.browse(path)
-                            } else if self.dirty() || self.saving {
-                                self.status =
-                                    "Save or discard changes before opening another file".into();
-                                return;
+                    if let Some(node) = self.browser.selected() {
+                        let path = node.path.clone();
+                        if node.directory {
+                            if node.expanded {
+                                if key.code == K::Enter {
+                                    self.browser.collapse();
+                                } else {
+                                    self.browser.select_first_child();
+                                }
                             } else {
-                                c.open(path, false)
-                            };
-                            match result {
-                                Ok(()) => self.loading = true,
-                                Err(e) => self.status = e.to_string(),
+                                self.browser.expanding = Some(self.browser.selected);
+                                self.browse(path);
                             }
+                        } else if !self.saving {
+                            self.select_file(path, false);
                         }
                     }
                 }
-                K::Esc if self.has_file => self.close_prompt(),
-                K::Char('q') if key.modifiers.contains(M::CONTROL) => {
-                    self.prompt = Prompt::None;
-                    self.key(key, 1);
-                }
+                K::Esc if self.has_document() => self.close_prompt(),
                 _ => {}
             }
             return;
@@ -589,37 +1067,72 @@ impl App {
             self.close_prompt();
             return;
         }
-        match self.prompt {
-            Prompt::Quit => match key.code {
-                K::Char('s') => {
-                    self.quit_after_save = true;
-                    self.save(false);
+        if self.prompt == Prompt::Open && key.modifiers.is_empty() {
+            match key.code {
+                K::Tab => {
+                    if self.input == "~" && !self.remote_file && std::env::var_os("HOME").is_some()
+                    {
+                        self.input.push('/');
+                        self.refresh_paths();
+                    } else if self.paths.apply(&mut self.input) {
+                        self.refresh_paths();
+                    } else if self.paths.request.is_some() {
+                        self.paths.pending_action = Some(PathAction::Complete);
+                    }
+                    return;
                 }
-                K::Char('d') => self.quit = true,
-                K::Char('c') => self.close_prompt(),
+                K::Enter if self.paths.pending_action.is_some() => {
+                    self.paths.pending_action = Some(PathAction::Open);
+                    return;
+                }
+                K::Up | K::Down => {
+                    self.paths.select(key.code == K::Down);
+                    return;
+                }
                 _ => {}
-            },
-            Prompt::Conflict => match key.code {
-                K::Char('o') => self.save(true),
-                K::Char('r') => {
-                    if let Some(p) = self.save_as.as_ref().or(self.path.as_ref()) {
-                        if self.remote_file {
-                            if self.connection.as_ref().is_none_or(|c| c.reload().is_err()) {
-                                self.close_prompt();
-                                self.status = "Offline | Ctrl+E local copy".into();
-                                return;
-                            }
-                        } else {
-                            self.worker.load(p.clone());
-                        }
-                        self.loading = true;
-                        self.close_prompt();
-                        self.status = "Reloading…".into();
+            }
+        }
+        match self.prompt {
+            Prompt::Switch | Prompt::Quit | Prompt::Close => match key.code {
+                K::Char('s') => {
+                    if let Some(finish) = self.finish.take() {
+                        self.save_for_finish(finish);
+                    }
+                }
+                K::Char('d') => {
+                    if let Some(finish) = self.finish.take() {
+                        self.finish_now(finish);
                     }
                 }
                 K::Char('c') => self.close_prompt(),
                 _ => {}
             },
+            Prompt::Conflict => {
+                match key.code {
+                    K::Char('o') => self.save(true),
+                    K::Char('r') => {
+                        if let Some(p) = self.save_as.as_ref().or(self.document.path.as_ref()) {
+                            if self.remote_file {
+                                if self.connection.as_ref().is_none_or(|c| {
+                                    c.reload(p.to_string_lossy().into_owned()).is_err()
+                                }) {
+                                    self.close_prompt();
+                                    self.status = "Offline | Ctrl+R local copy".into();
+                                    return;
+                                }
+                            } else {
+                                self.worker.load(p.clone());
+                            }
+                            self.loading = true;
+                            self.reloading = true;
+                            self.close_prompt();
+                            self.status = "Reloading…".into();
+                        }
+                    }
+                    K::Char('c') => self.close_prompt(),
+                    _ => {}
+                }
+            }
             _ => match key.code {
                 K::Enter => match self.prompt {
                     Prompt::NewFile => {
@@ -631,33 +1144,48 @@ impl App {
                             self.status = "Enter a filename without directory separators".into();
                             return;
                         }
-                        let path = std::path::Path::new(&self.directory)
-                            .join(&self.input)
-                            .to_string_lossy()
-                            .into_owned();
-                        match self.connection.as_ref().map(|c| c.open(path, true)) {
-                            Some(Ok(())) => {
-                                self.loading = true;
-                                self.prompt = Prompt::Browser;
-                                self.status = "Opening new file…".into();
-                            }
-                            Some(Err(e)) => self.status = e.to_string(),
-                            None => self.status = "SSH offline".into(),
-                        }
+                        let directory = self
+                            .new_file_directory
+                            .take()
+                            .unwrap_or_else(|| self.working_directory().to_owned());
+                        let path = directory.join(&self.input);
+                        self.prompt = Prompt::Browser;
+                        self.status = "Opening new file…".into();
+                        self.select_file(path, true);
+                    }
+                    Prompt::Open if !self.input.is_empty() => {
+                        let target = self.parse_target(&self.input);
+                        self.request_open(target);
+                    }
+                    Prompt::Ssh if !self.input.trim().is_empty() => {
+                        let host = self
+                            .input
+                            .trim()
+                            .strip_prefix("ssh://")
+                            .unwrap_or(self.input.trim());
+                        self.request_open(Target::Ssh(format!("ssh://{host}")));
                     }
                     Prompt::Recovery if !self.input.is_empty() => {
-                        self.worker
-                            .recover(PathBuf::from(&self.input), self.editor.buffer.doc.clone());
+                        self.worker.recover(
+                            PathBuf::from(&self.input),
+                            self.document.editor.buffer.doc.clone(),
+                        );
                         self.close_prompt();
                     }
                     Prompt::Path if !self.input.is_empty() => {
-                        self.save_as = Some(PathBuf::from(&self.input));
-                        self.save(false);
+                        let path = PathBuf::from(&self.input);
+                        let path = path.canonicalize().unwrap_or(path);
+                        if self.find_tab(&path).is_some() {
+                            self.status = "File already open".into();
+                        } else {
+                            self.save_as = Some(path);
+                            self.save(false);
+                        }
                     }
                     Prompt::Line => {
                         if let Ok(n) = self.input.parse::<usize>() {
-                            let r = &self.editor.buffer.doc.rope;
-                            self.editor.buffer.cursor = Cursor {
+                            let r = &self.document.editor.buffer.doc.rope;
+                            self.document.editor.buffer.cursor = Cursor {
                                 pos: r.line_to_char(n.saturating_sub(1).min(r.len_lines() - 1)),
                                 anchor: None,
                             };
@@ -666,10 +1194,10 @@ impl App {
                     }
                     Prompt::Search => {
                         let reverse = key.modifiers.contains(M::SHIFT);
-                        let pos = self.editor.buffer.cursor.pos;
+                        let pos = self.document.editor.buffer.cursor.pos;
                         let from = if reverse {
                             pos
-                        } else if pos == self.editor.buffer.doc.rope.len_chars() {
+                        } else if pos == self.document.editor.buffer.doc.rope.len_chars() {
                             0
                         } else {
                             pos + 1
@@ -684,8 +1212,11 @@ impl App {
                     } else {
                         self.input.pop();
                     }
-                    if self.prompt == Prompt::Search {
-                        self.editor.buffer.cursor = Cursor {
+                    if self.prompt == Prompt::Open {
+                        self.paths.pending_action = None;
+                        self.refresh_paths();
+                    } else if self.prompt == Prompt::Search {
+                        self.document.editor.buffer.cursor = Cursor {
                             pos: self.search_origin,
                             anchor: None,
                         };
@@ -742,7 +1273,8 @@ impl App {
                 }
                 K::Tab => {
                     let item = &self.code.choices[self.code.choice];
-                    self.editor
+                    self.document
+                        .editor
                         .buffer
                         .replace(item.range.clone(), &item.text, false);
                     self.code.dismiss();
@@ -755,19 +1287,100 @@ impl App {
                 _ => {}
             }
         }
+        if self.opening.is_some() && key.code == K::Esc && self.prompt != Prompt::HostKey {
+            self.opening = None;
+            self.loading = false;
+            self.close_prompt();
+            self.status = "Open cancelled".into();
+            return;
+        }
+        if matches!(self.prompt, Prompt::None | Prompt::Browser) && key.modifiers == M::CONTROL {
+            match key.code {
+                K::Char('q' | 'w') if !self.loading => {
+                    let finish = if key.code == K::Char('q') {
+                        Finish::Quit
+                    } else {
+                        Finish::Close
+                    };
+                    if self.saving {
+                        self.finish = Some(finish);
+                    } else {
+                        self.request_finish(finish);
+                    }
+                    return;
+                }
+                K::Char(digit @ '1'..='9') => {
+                    self.switch_tab(digit as usize - '1' as usize);
+                    return;
+                }
+                K::PageUp | K::PageDown if !self.tabs.is_empty() => {
+                    let count = self.tabs.len() + 1;
+                    let next = if key.code == K::PageUp {
+                        (self.tab + count - 1) % count
+                    } else {
+                        (self.tab + 1) % count
+                    };
+                    self.switch_tab(next);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !self.loading && matches!(self.prompt, Prompt::None | Prompt::Browser) {
+            let ctrl = key.modifiers.contains(M::CONTROL);
+            let shifted = key.modifiers.contains(M::SHIFT);
+            match key.code {
+                K::F(2) => {
+                    self.code.dismiss();
+                    self.welcome = false;
+                    self.toggle_browser();
+                    return;
+                }
+                K::Char('e' | 'E') if ctrl && shifted => {
+                    self.code.dismiss();
+                    self.welcome = false;
+                    self.toggle_browser();
+                    return;
+                }
+                K::F(3) if self.browser.visible && self.has_document() => {
+                    self.code.dismiss();
+                    self.focus_browser();
+                    return;
+                }
+                K::Char('e') if ctrl => {
+                    self.code.dismiss();
+                    self.welcome = false;
+                    self.focus_browser();
+                    return;
+                }
+                K::Char('p') if ctrl => {
+                    self.code.dismiss();
+                    self.welcome = false;
+                    self.open_finder();
+                    return;
+                }
+                K::Char('k' | 'r')
+                    if ctrl
+                        && (key.code == K::Char('k')
+                            || self.remote_file && self.document.path.is_some()) =>
+                {
+                    self.code.dismiss();
+                    self.welcome = false;
+                    self.input.clear();
+                    self.status.clear();
+                    self.prompt = if key.code == K::Char('k') {
+                        Prompt::Ssh
+                    } else {
+                        Prompt::Recovery
+                    };
+                    return;
+                }
+                _ => {}
+            }
+        }
         self.code.dismiss();
         if self.prompt != Prompt::None {
             self.modal(key);
-            return;
-        }
-        if key.modifiers.contains(M::CONTROL) && key.code == K::Char('q') {
-            if self.saving {
-                self.quit_after_save = true;
-            } else if self.dirty() {
-                self.prompt = Prompt::Quit;
-            } else {
-                self.quit = true;
-            }
             return;
         }
         if self.loading {
@@ -776,35 +1389,54 @@ impl App {
         self.welcome = false;
         self.status.clear();
         if key.modifiers.contains(M::CONTROL) {
-            self.editor.buffer.break_group();
+            self.document.editor.buffer.break_group();
             match key.code {
                 K::Char('o') if self.remote_file => {
-                    if let Some(c) = &self.connection {
-                        let dir = self
-                            .path
-                            .as_ref()
-                            .and_then(|p| p.parent())
-                            .unwrap_or(std::path::Path::new("/"))
-                            .to_string_lossy()
-                            .into_owned();
-                        match c.browse(dir) {
-                            Ok(()) => self.loading = true,
-                            Err(e) => self.status = e.to_string(),
-                        }
+                    let directory = self
+                        .document
+                        .path
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .unwrap_or_else(|| self.working_directory());
+                    self.browse(directory.to_owned());
+                }
+                K::Char('o') => self.open_finder(),
+                K::Left | K::Right => self
+                    .document
+                    .editor
+                    .word_movement(key.code == K::Right, key.modifiers.contains(M::SHIFT)),
+                K::Backspace | K::Char('h')
+                    if !self.remote_file || self.document.path.is_some() =>
+                {
+                    self.delete(true, false);
+                }
+                K::Char('a') => self.document.editor.select_all(),
+                K::Char('c') => {
+                    let range = self.document.editor.buffer.cursor.selection();
+                    if !range.is_empty() {
+                        let text = String::from(self.document.editor.buffer.doc.rope.slice(range));
+                        self.clipboard.copy(&self.worker, text.into());
                     }
                 }
-                K::Char('e') if self.remote_file => {
-                    self.input.clear();
-                    self.prompt = Prompt::Recovery;
+                K::Char('v')
+                    if !self.document.editor.read_only
+                        && (!self.remote_file || self.document.path.is_some()) =>
+                {
+                    self.clipboard_document = self.code.document;
+                    if let Some(text) = self.clipboard.paste(&self.worker) {
+                        self.paste(&text);
+                    }
                 }
                 K::Char(' ') => self.request_code_tools(CompletionTrigger::Manual),
                 K::Char('s') => self.save(false),
-                K::Char('z' | 'y') if !self.editor.read_only => {
-                    self.editor.buffer.history(key.code == K::Char('y'))
-                }
+                K::Char('z' | 'y') if !self.document.editor.read_only => self
+                    .document
+                    .editor
+                    .buffer
+                    .history(key.code == K::Char('y')),
                 K::Char('f' | 'g') => {
                     self.input.clear();
-                    self.search_origin = self.editor.buffer.cursor.pos;
+                    self.search_origin = self.document.editor.buffer.cursor.pos;
                     self.prompt = if key.code == K::Char('f') {
                         Prompt::Search
                     } else {
@@ -813,12 +1445,16 @@ impl App {
                 }
                 _ => {}
             }
-        } else if !key.modifiers.contains(M::ALT) {
+        } else if !key.modifiers.contains(M::ALT)
+            && (!self.remote_file || self.document.path.is_some())
+        {
             match key.code {
                 K::Char(c) => {
-                    self.editor.edit(c.encode_utf8(&mut [0; 4]), None, true);
-                    let doc = &self.editor.buffer.doc.rope;
-                    let pos = self.editor.buffer.cursor.pos;
+                    self.document
+                        .editor
+                        .edit(c.encode_utf8(&mut [0; 4]), None, true);
+                    let doc = &self.document.editor.buffer.doc.rope;
+                    let pos = self.document.editor.buffer.cursor.pos;
                     if identifier_character(c)
                         || c == '.'
                         || (pos >= 2 && matches!((doc.char(pos - 2), c), (':', ':') | ('-', '>')))
@@ -830,30 +1466,40 @@ impl App {
                     self.code.restart();
                     self.request_code_tools(CompletionTrigger::Sync);
                 }
-                K::Tab => self.editor.edit("\t", None, false),
+                K::Tab => self.document.editor.edit("\t", None, false),
                 K::Enter => {
-                    let r = &self.editor.buffer.doc.rope;
+                    let r = &self.document.editor.buffer.doc.rope;
                     let line = r.line(0);
                     let crlf =
                         line.len_chars() >= 2 && line.slice(line.len_chars() - 2..) == "\r\n";
-                    self.editor
+                    self.document
+                        .editor
                         .edit(if crlf { "\r\n" } else { "\n" }, None, false);
                 }
                 K::Backspace | K::Delete => {
-                    let version = self.editor.buffer.doc.version;
-                    self.editor.edit("", Some(key.code == K::Delete), false);
-                    let pos = self.editor.buffer.cursor.pos;
-                    if self.editor.buffer.doc.version != version
-                        && pos > 0
-                        && identifier_character(self.editor.buffer.doc.rope.char(pos - 1))
-                    {
-                        self.request_code_tools(CompletionTrigger::Automatic);
-                    }
+                    self.delete(false, key.code == K::Delete);
                 }
-                _ => self
-                    .editor
-                    .movement(key.code, key.modifiers.contains(M::SHIFT), page),
+                _ => self.document.editor.movement(
+                    key.code,
+                    key.modifiers.contains(M::SHIFT),
+                    page.saturating_sub(usize::from(!self.tabs.is_empty())),
+                ),
             }
+        }
+    }
+    fn delete(&mut self, word: bool, forward: bool) {
+        let version = self.document.editor.buffer.doc.version;
+        if word {
+            self.document.editor.delete_word_backward();
+        } else {
+            self.document.editor.edit("", Some(forward), false);
+        }
+        let pos = self.document.editor.buffer.cursor.pos;
+        if self.document.editor.buffer.doc.version != version
+            && pos > 0
+            && identifier_character(self.document.editor.buffer.doc.rope.char(pos - 1))
+        {
+            self.request_code_tools(CompletionTrigger::Automatic);
         }
     }
     pub fn paste(&mut self, text: &str) {
@@ -864,11 +1510,70 @@ impl App {
                 .extend(text.chars().filter(|ch| !ch.is_control()));
             return;
         }
-        if !self.loading && self.prompt == Prompt::None {
+        if matches!(self.prompt, Prompt::Open | Prompt::Ssh | Prompt::NewFile) {
+            self.input
+                .extend(text.chars().filter(|ch| !ch.is_control()));
+            if self.prompt == Prompt::Open {
+                self.paths.pending_action = None;
+                self.refresh_paths();
+            }
+            return;
+        }
+        if !text.is_empty()
+            && !self.loading
+            && self.prompt == Prompt::None
+            && (!self.remote_file || self.document.path.is_some())
+        {
             self.welcome = false;
-            self.editor.edit(text, None, false);
+            self.document.editor.edit(text, None, false);
         }
     }
+
+    fn draw_tabs(&self, screen: &mut Screen) -> usize {
+        use blaze::render::style::{Color, Style};
+        use unicode_width::UnicodeWidthChar;
+        let (width, height) = screen.size();
+        if self.tabs.is_empty() || width == 0 || height < 3 {
+            return 0;
+        }
+        let count = self.tabs.len() + 1;
+        let slot = (width / count.min(5)).clamp(12, 24).min(width);
+        let visible = width / slot;
+        let first = self.tab.saturating_add(1).saturating_sub(visible);
+        for (offset, doc) in self.documents().skip(first).take(visible).enumerate() {
+            let index = first + offset;
+            let start = offset * slot;
+            let end = start + slot;
+            let style = Style {
+                fg: Color::Indexed(255),
+                bg: Color::Indexed(if index == self.tab { 24 } else { 235 }),
+                ..Default::default()
+            };
+            for x in start..end {
+                screen.put(x, 0, ' ', style);
+            }
+            let name = doc
+                .path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_else(|| "Untitled".into());
+            let label = format!("{} {name}", index + 1);
+            let mut x = start;
+            let limit = end.saturating_sub(1 + usize::from(doc.dirty()));
+            for ch in label.chars() {
+                if x >= limit || x + ch.width().unwrap_or(0) > limit {
+                    break;
+                }
+                x += screen.put(x, 0, ch, style);
+            }
+            if doc.dirty() {
+                screen.put(x, 0, '*', style);
+            }
+        }
+        1
+    }
+
     pub fn draw(&mut self, s: &mut Screen, us: u128) -> (usize, usize) {
         if self.welcome && self.prompt == Prompt::None {
             compose(s, true, us);
@@ -886,45 +1591,29 @@ impl App {
             );
             return (0, s.size().1.saturating_sub(1));
         }
-        if matches!(self.prompt, Prompt::Browser | Prompt::NewFile) {
-            use blaze::render::style::{Color, Modifiers, Style};
-            let (w, h) = s.size();
-            s.text(0, 0, &self.directory, Style::default());
-            let rows = h.saturating_sub(2);
-            self.directory_top = self.directory_top.clamp(
-                self.selected.saturating_sub(rows.saturating_sub(1)),
-                self.selected,
-            );
-            for (i, entry) in self
-                .entries
-                .iter()
-                .enumerate()
-                .skip(self.directory_top)
-                .take(rows)
-            {
-                let style = if i == self.selected {
-                    Style {
-                        mods: Modifiers(Modifiers::REVERSED),
-                        ..Default::default()
-                    }
-                } else if entry.directory {
-                    Style {
-                        fg: Color::Indexed(75),
-                        ..Default::default()
-                    }
-                } else {
-                    Style::default()
-                };
-                for x in 0..w {
-                    s.put(x, i - self.directory_top + 1, ' ', style);
-                }
-                let row = i - self.directory_top + 1;
-                s.text(0, row, &entry.name, style);
-                if entry.directory {
-                    use unicode_width::UnicodeWidthStr;
-                    s.put(entry.name.width(), row, '/', style);
-                }
+        let (w, h) = s.size();
+        let top_edge = self.draw_tabs(s);
+        let tree_focused = matches!(self.prompt, Prompt::Browser | Prompt::NewFile);
+        let tree_width = if self.browser.visible && (w >= 45 || tree_focused) {
+            if w < 45 || !self.has_document() {
+                w
+            } else {
+                (w / 3).clamp(16, 32)
             }
+        } else {
+            0
+        };
+        let tree_cursor = if tree_width > 0 {
+            self.browser.draw(s, tree_width, top_edge, tree_focused)
+        } else {
+            0
+        };
+        let cursor = if tree_width < w {
+            self.document.editor.draw_at(s, tree_width, top_edge)
+        } else {
+            (0, tree_cursor)
+        };
+        if tree_focused {
             if self.prompt == Prompt::NewFile {
                 use unicode_width::UnicodeWidthStr;
                 status_line(
@@ -942,32 +1631,37 @@ impl App {
                 ),
                 format_args!(""),
             );
-            return (0, self.selected.saturating_sub(self.directory_top) + 1);
+            return (0, tree_cursor);
         }
-        let cursor = self.editor.draw(s);
-        self.schedule_highlights(s.size().1.saturating_sub(1));
+        self.schedule_highlights(h.saturating_sub(1 + top_edge));
         self.request_code_tools(CompletionTrigger::Sync);
         if self.prompt == Prompt::None {
-            self.draw_completion(s, cursor);
+            self.draw_completion(s, cursor, tree_width, top_edge);
+        } else if self.prompt == Prompt::Open {
+            self.paths.draw(s, top_edge);
+            return path_completion::draw_prompt(s, &self.input, &self.status);
         }
 
-        let (line, col) = self.editor.location();
+        let (line, col) = self.document.editor.location();
         let right = format_args!("Ln {}, Col {} | UTF-8 | {}µs", line + 1, col + 1, us);
         let prompt = match self.prompt {
-            Prompt::Quit => "Unsaved changes: [S]ave  [D]iscard  [C]ancel",
+            Prompt::Ssh => "SSH host or URL: ",
+            Prompt::Switch => "Switch with unsaved changes? [S]ave all  [D]iscard all  [C]ancel",
+            Prompt::Quit => "Unsaved changes: [S]ave all  [D]iscard all  [C]ancel",
+            Prompt::Close => "Close tab with unsaved changes? [S]ave  [D]iscard  [C]ancel",
             Prompt::Conflict => "File changed: [O]verwrite  [R]eload  [C]ancel",
             Prompt::Path => "Save as: ",
             Prompt::Line => "Go to line: ",
             Prompt::Search => "Find: ",
             Prompt::HostKey => "Accept host key? [y/N]",
             Prompt::Recovery => "Local copy path: ",
-            Prompt::Browser | Prompt::NewFile => "",
+            Prompt::Browser | Prompt::NewFile | Prompt::Open => "",
             Prompt::None => "",
         };
         if self.prompt != Prompt::None {
             let input = if matches!(
                 self.prompt,
-                Prompt::Recovery | Prompt::Path | Prompt::Line | Prompt::Search
+                Prompt::Ssh | Prompt::Recovery | Prompt::Path | Prompt::Line | Prompt::Search
             ) {
                 &self.input
             } else {
@@ -999,19 +1693,20 @@ impl App {
             );
             if matches!(
                 self.prompt,
-                Prompt::Recovery | Prompt::Search | Prompt::Path | Prompt::Line
+                Prompt::Ssh | Prompt::Recovery | Prompt::Search | Prompt::Path | Prompt::Line
             ) {
                 use unicode_width::UnicodeWidthStr;
                 return (prompt.width() + input.width(), s.size().1.saturating_sub(1));
             }
         } else {
             let name = self
+                .document
                 .path
                 .as_ref()
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy())
                 .unwrap_or("Untitled".into());
-            let flag = if self.editor.read_only {
+            let flag = if self.document.editor.read_only {
                 " [BINARY / NON-UTF8: READ-ONLY]"
             } else if self.dirty() {
                 " [+]"

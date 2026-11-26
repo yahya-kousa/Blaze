@@ -12,27 +12,53 @@ target/release/blaze notes.txt
 target/release/blaze 'ssh://user@host/home/user/project/'
 ```
 
-Omit the path for a new local buffer. SSH URLs accept a host, optional port, and optional absolute path. A directory starts the remote browser. In the browser, use the arrow keys to select an entry, **Enter** to open it, **Backspace** to go up, and **n** to name a new file. The file is created on the first save.
+Omit the path for a new local buffer. Opening a directory shows its file tree. Use **Up** and **Down** to select an entry, **Enter** to open a file or expand a folder, **Left** to collapse a folder or move to its parent entry, and **Backspace** to move the tree root up a directory. Press **n** to name a new file. Its first save creates it on disk.
+
+Press **Ctrl+P** and start typing a file or directory path. Suggestions match case-insensitively. Use **Up** and **Down** to choose a suggestion, **Tab** to fill in its actual spelling, and **Enter** to open the path. Completing a directory adds a trailing slash so you can keep navigating. Relative paths start at the tree root when a tree is open. Use an absolute `file:///…` path to return from SSH to a local file or directory. **Ctrl+K** accepts a host, SSH alias, or URL and connects from inside the editor.
+
+Open multiple files in tabs in the current local or SSH workspace. Each tab keeps its edits and cursor position. **Ctrl+W** closes the current tab and prompts if it has unsaved changes. Changing workspaces or quitting prompts for unsaved changes across all tabs. Number shortcuts require a terminal that reports modified digits. **Ctrl+PageUp/PageDown** cycles through the tabs.
 
 | Key | Action |
 |---|---|
 | Ctrl+S | Save |
+| Ctrl+1 through Ctrl+9 | Switch to the corresponding tab |
+| Ctrl+PageUp / Ctrl+PageDown | Switch to the previous / next tab |
+| Ctrl+W | Close the current tab |
 | Ctrl+Q | Quit with a prompt for unsaved changes |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+F | Search forward. Enter and Shift+Enter move between matches |
 | Ctrl+G | Go to a line |
 | Shift + arrow keys | Extend selection |
+| Ctrl+Left / Ctrl+Right | Move by word |
+| Ctrl+Shift+Left / Ctrl+Shift+Right | Extend the selection by word |
+| Ctrl+Backspace | Delete the previous word or the active selection |
+| Ctrl+A | Select the entire buffer |
+| Ctrl+C / Ctrl+V | Copy the selection / paste at the cursor or replace the selection |
+| Ctrl+P | Open a file or directory by path |
+| Ctrl+K | Connect to an SSH host |
+| Ctrl+Shift+E / F2 | Toggle the file tree |
+| Ctrl+E / F3 | Move focus between the tree and the editor. Ctrl+E also opens a hidden tree |
 | Ctrl+O | Open the current file’s directory during an SSH session |
-| Ctrl+E | Save an emergency local copy of the remote buffer |
+| Ctrl+R | Save an emergency local copy of the remote buffer |
 | Ctrl+Space | Request suggestions on demand |
 | Up / Down, Tab, Esc | Navigate, accept, or dismiss suggestions |
 | F5 | Retry starting the language server |
+
+Blaze integrates with the system clipboard through macOS's `pbcopy` and `pbpaste`, `wl-clipboard` on Wayland, or `xclip` on X11. Without a clipboard helper, Ctrl+C and Ctrl+V work within the Blaze session. Terminal paste also works.
+
+Kitty uses **Ctrl+Shift+E** for its URL picker and **Ctrl+Shift+Left/Right** to switch tabs. Add these lines to your local `kitty.conf` and reload with **Ctrl+Shift+F5** to pass the shortcuts through to Blaze. **F2** also toggles the file tree. [Kitty shortcut documentation](https://sw.kovidgoyal.net/kitty/mapping/#unmapping-default-shortcuts)
+
+```conf
+map ctrl+shift+e no_op
+map ctrl+shift+left no_op
+map ctrl+shift+right no_op
+```
 
 ### Remote setup
 
 The client verifies host keys against `known_hosts` using the local OpenSSH `ssh-keygen`. For a new host, compare the displayed SHA-256 fingerprint with a trusted value before accepting it. Authentication can use an SSH agent, an identity file, or the password prompt.
 
-Blaze uses a compatible `blaze` already on the remote `PATH`, or it uploads a temporary copy when the local and remote platform match. Automatic upload supports x86-64 and ARM64 on Linux and macOS and requires compatible system libraries and a writable, executable temporary directory. For a different platform, place a compatible build on the remote `PATH`. Unsaved edits remain in the local buffer during a disconnect. Use **Ctrl+E** to write a recovery copy while offline.
+Blaze uses a compatible `blaze` already on the remote `PATH`, or it uploads a temporary copy when the local and remote platform match. Automatic upload supports x86-64 and ARM64 on Linux and macOS and requires compatible system libraries and a writable, executable temporary directory. For a different platform, place a compatible build on the remote `PATH`. Unsaved edits remain in the local buffer during a disconnect. Use **Ctrl+R** to write a recovery copy while offline.
 
 ### Code editing
 

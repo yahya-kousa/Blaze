@@ -83,6 +83,76 @@ impl Editor {
         };
         cursor.pos = pos;
     }
+    pub fn word_movement(&mut self, forward: bool, extend: bool) {
+        self.buffer.break_group();
+        self.goal = None;
+        let pos = self.word_boundary(forward);
+        let cursor = &mut self.buffer.cursor;
+        cursor.anchor = extend.then(|| cursor.anchor.unwrap_or(cursor.pos));
+        cursor.pos = pos;
+    }
+    fn word_boundary(&self, forward: bool) -> usize {
+        let rope = &self.buffer.doc.rope;
+        let mut pos = self.buffer.cursor.pos;
+        let mut chars = rope.chars_at(pos);
+        if !forward {
+            chars.reverse();
+        }
+        let mut chars = chars.peekable();
+        let word = |ch: &char| {
+            ch.is_alphanumeric()
+                || *ch == '_'
+                || unicode_width::UnicodeWidthChar::width(*ch) == Some(0)
+        };
+        let advance = |pos: &mut usize| if forward { *pos += 1 } else { *pos -= 1 };
+        if !forward {
+            while chars.peek().is_some_and(|ch| !word(ch)) {
+                chars.next();
+                advance(&mut pos);
+            }
+        }
+        while chars.peek().is_some_and(word) {
+            chars.next();
+            advance(&mut pos);
+        }
+        if forward {
+            while chars.peek().is_some_and(|ch| !word(ch)) {
+                chars.next();
+                advance(&mut pos);
+            }
+        }
+        // Round toward the beginning of a grapheme if a word boundary falls inside one.
+        if pos > 0 && pos < rope.len_chars() {
+            let before = boundary(rope, pos, false);
+            if boundary(rope, before, true) != pos {
+                pos = if forward {
+                    boundary(rope, pos, true)
+                } else {
+                    before
+                };
+            }
+        }
+        pos
+    }
+    pub fn delete_word_backward(&mut self) {
+        if self.read_only {
+            return;
+        }
+        self.goal = None;
+        let mut range = self.buffer.cursor.selection();
+        if range.is_empty() {
+            range.start = self.word_boundary(false);
+        }
+        self.buffer.replace(range, "", false);
+    }
+    pub fn select_all(&mut self) {
+        self.buffer.break_group();
+        self.goal = None;
+        self.buffer.cursor = crate::buffer::Cursor {
+            pos: self.buffer.doc.rope.len_chars(),
+            anchor: Some(0),
+        };
+    }
     pub fn edit(&mut self, text: &str, delete: Option<bool>, typing: bool) {
         if self.read_only {
             return;
@@ -98,8 +168,15 @@ impl Editor {
         self.buffer.replace(range, text, typing);
     }
     pub fn draw(&mut self, s: &mut Screen) -> (usize, usize) {
-        let (w, h) = s.size();
-        let rows = h.saturating_sub(1);
+        self.draw_from(s, 0)
+    }
+    pub fn draw_from(&mut self, s: &mut Screen, left_edge: usize) -> (usize, usize) {
+        self.draw_at(s, left_edge, 0)
+    }
+    pub fn draw_at(&mut self, s: &mut Screen, left_edge: usize, top_edge: usize) -> (usize, usize) {
+        let (right_edge, h) = s.size();
+        let w = right_edge.saturating_sub(left_edge);
+        let rows = h.saturating_sub(1 + top_edge);
         let (line, col) = self.location();
         let r = &self.buffer.doc.rope;
         let gutter = (r.len_lines().ilog10() as usize + 2).min(w.saturating_sub(2));
@@ -130,11 +207,12 @@ impl Editor {
         for y in 0..rows.min(r.len_lines() - self.top) {
             use std::fmt::Write;
             let number = self.top + y;
+            let y = top_edge + y;
             self.scratch.clear();
             if gutter > 0 {
                 let _ = write!(self.scratch, "{:>pad$} ", number + 1, pad = gutter - 1);
                 s.text(
-                    0,
+                    left_edge,
                     y,
                     &self.scratch,
                     Style {
@@ -176,11 +254,11 @@ impl Editor {
                 }
                 if g == "\t" {
                     for _ in 0..4 {
-                        s.put(x, y, ' ', style);
+                        s.put(left_edge + x, y, ' ', style);
                         x += 1;
                     }
                 } else {
-                    let n = s.glyph(x, y, g, style);
+                    let n = s.glyph(left_edge + x, y, g, style);
                     if n == 0 && g.width() > 0 {
                         break;
                     }
@@ -189,7 +267,7 @@ impl Editor {
                 pos += g.chars().count();
             }
         }
-        (gutter + distance, line - self.top)
+        (left_edge + gutter + distance, top_edge + line - self.top)
     }
 }
 fn display_width(g: &str) -> usize {

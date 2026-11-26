@@ -1,4 +1,6 @@
 mod app;
+mod browser;
+mod clipboard;
 use blaze::{
     render::screen::Screen,
     terminal::{self, TerminalGuard},
@@ -53,6 +55,11 @@ fn main() -> io::Result<()> {
             screen.present(&mut io::stdout().lock(), cursor)?;
             frame_us = start.elapsed().as_micros();
             dirty = false;
+        }
+        // Keep copy and paste in order with the keys that follow them.
+        if app.clipboard_pending() {
+            std::thread::sleep(Duration::from_millis(4));
+            continue;
         }
         if !event::poll(Duration::from_millis(4))? {
             continue;
