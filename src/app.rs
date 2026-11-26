@@ -17,7 +17,9 @@ use std::{
 };
 
 mod path_completion;
+mod project_picker;
 use path_completion::{PathAction, PathCompletion};
+use project_picker::{Mode as ProjectMode, Picker as ProjectPicker};
 
 #[derive(PartialEq)]
 enum Prompt {
@@ -33,6 +35,7 @@ enum Prompt {
     Browser,
     NewFile,
     Open,
+    Project,
     Ssh,
     Switch,
 }
@@ -107,11 +110,14 @@ pub struct App {
     clipboard: Clipboard,
     clipboard_document: u64,
     code: CodeTools,
+    project: Option<ProjectPicker>,
+    project_root: Option<PathBuf>,
     worker: Worker,
     save_as: Option<PathBuf>,
     prompt: Prompt,
     input: String,
     paths: PathCompletion,
+    project_jump: Option<(usize, usize)>,
     status: String,
     welcome: bool,
     loading: bool,
@@ -160,6 +166,9 @@ impl App {
             prompt: Prompt::None,
             input: String::new(),
             paths: PathCompletion::default(),
+            project: None,
+            project_root: None,
+            project_jump: None,
             status: if loading {
                 "Loading…".into()
             } else {
@@ -303,6 +312,118 @@ impl App {
         self.refresh_paths();
     }
 
+    fn open_project_picker(&mut self, mode: ProjectMode) {
+        let root = self
+            .browser
+            .root
+            .as_ref()
+            .or(self.project_root.as_ref())
+            .map_or_else(|| self.working_directory().to_owned(), PathBuf::clone);
+        self.project_root.get_or_insert_with(|| root.clone());
+        self.project = Some(ProjectPicker::new(
+            mode,
+            root,
+            self.prompt == Prompt::Browser,
+        ));
+        self.prompt = Prompt::Project;
+        self.welcome = false;
+        self.code.dismiss();
+        if mode == ProjectMode::QuickOpen {
+            self.scan_project();
+        }
+    }
+
+    fn scan_project(&mut self) {
+        if let Some(picker) = &mut self.project {
+            if self.remote_file && self.connection.is_none() {
+                picker.status = "SSH offline".into();
+                return;
+            }
+            let query = (picker.mode == ProjectMode::Search).then(|| picker.input.clone());
+            if query.as_ref().is_none_or(|text| !text.is_empty()) {
+                picker.start(self.worker.scan_project(
+                    picker.root.clone(),
+                    query,
+                    self.connection.clone(),
+                ));
+            }
+        }
+    }
+
+    fn project_key(&mut self, key: KeyEvent) {
+        let Some(picker) = &mut self.project else {
+            return;
+        };
+        if !key.modifiers.is_empty() && key.modifiers != M::SHIFT {
+            return;
+        }
+        match key.code {
+            K::Esc => {
+                let from_tree = picker.from_tree;
+                self.project = None;
+                self.prompt = if from_tree {
+                    Prompt::Browser
+                } else {
+                    Prompt::None
+                };
+            }
+            K::Up | K::Down => picker.move_selection(key.code == K::Down),
+            K::Enter if picker.mode == ProjectMode::Search && !picker.started => {
+                self.scan_project()
+            }
+            K::Enter if self.saving => picker.status = "Wait for the save to finish".into(),
+            K::Enter => {
+                if let Some(hit) = picker.selected() {
+                    let path = picker.root.join(&hit.path);
+                    let location = hit.location;
+                    let already_open = self.find_tab(&path).is_some();
+                    self.project = None;
+                    self.prompt = Prompt::None;
+                    let target = if self.remote_file {
+                        Target::Remote(path.to_string_lossy().into_owned())
+                    } else {
+                        Target::Local(path)
+                    };
+                    self.request_open(target);
+                    if self.loading || already_open {
+                        self.project_jump = location;
+                        if !self.loading {
+                            self.apply_project_jump();
+                        }
+                    }
+                } else if picker.mode == ProjectMode::QuickOpen && !picker.started {
+                    self.scan_project();
+                }
+            }
+            K::Backspace => {
+                picker.input.pop();
+                picker.edited();
+            }
+            K::Char(ch) if !ch.is_control() => {
+                picker.input.push(ch);
+                picker.edited();
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_project_jump(&mut self) {
+        if let Some((line, column)) = self.project_jump.take() {
+            let buffer = &mut self.document.editor.buffer;
+            let rope = &buffer.doc.rope;
+            let line = line.min(rope.len_lines() - 1);
+            let start = rope.line_to_char(line);
+            let end = if line + 1 == rope.len_lines() {
+                rope.len_chars()
+            } else {
+                blaze::buffer::boundary(rope, rope.line_to_char(line + 1), false)
+            };
+            let pos = start + column.min(end - start);
+            buffer.break_group();
+            buffer.cursor = Cursor { pos, anchor: None };
+        }
+    }
+
     fn refresh_paths(&mut self) {
         let Some((parent, prefix)) = PathCompletion::split(&self.input) else {
             self.paths.clear_choices();
@@ -424,6 +545,15 @@ impl App {
     }
 
     fn open_tab(&mut self, file: Loaded) {
+        if self.project_root.is_none() {
+            self.project_root = file.path.parent().map(|parent| {
+                if parent.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    parent.to_owned()
+                }
+            });
+        }
         if !self.reloading {
             if let Some(index) = self.find_tab(&file.path) {
                 self.switch_tab(index);
@@ -525,6 +655,7 @@ impl App {
                             self.connection = None;
                             self.ssh_status.clear();
                             self.browser = Browser::default();
+                            self.project_root = None;
                             self.tabs.clear();
                             self.tab = 0;
                             self.document = Document::default();
@@ -760,7 +891,7 @@ impl App {
         }
     }
     pub fn poll(&mut self) -> io::Result<bool> {
-        let mut redraw = false;
+        let mut redraw = self.project.as_mut().is_some_and(ProjectPicker::poll);
         while let Some(event) = self.next_reply() {
             redraw = true;
             match event {
@@ -799,6 +930,7 @@ impl App {
                 }
                 Reply::Directory(result) => {
                     self.loading = false;
+                    self.project_jump = None;
                     match result {
                         Ok(listing) => {
                             self.browser.load(listing);
@@ -859,6 +991,7 @@ impl App {
                     }
                     self.loading = false;
                     self.reloading = false;
+                    self.project_jump = None;
                     self.browser.expanding = None;
                     self.document.full_save = true;
                     if self.prompt == Prompt::Open
@@ -887,12 +1020,14 @@ impl App {
                                 || self.prompt == Prompt::Browser =>
                         {
                             self.reloading = false;
+                            self.project_jump = None;
                             self.status = e.to_string();
                             continue;
                         }
                         Err(e) => return Err(e),
                     };
                     self.open_tab(file);
+                    self.apply_project_jump();
                 }
                 Reply::Saved {
                     result,
@@ -987,6 +1122,10 @@ impl App {
         self.pending_search = None;
     }
     fn modal(&mut self, key: KeyEvent) {
+        if self.prompt == Prompt::Project {
+            self.project_key(key);
+            return;
+        }
         if self.prompt == Prompt::Browser {
             if self.loading {
                 return;
@@ -1294,9 +1433,10 @@ impl App {
             self.status = "Open cancelled".into();
             return;
         }
-        if matches!(self.prompt, Prompt::None | Prompt::Browser) && key.modifiers == M::CONTROL {
+        if matches!(self.prompt, Prompt::None | Prompt::Browser) {
+            let ctrl = key.modifiers == M::CONTROL;
             match key.code {
-                K::Char('q' | 'w') if !self.loading => {
+                K::Char('q' | 'w') if ctrl && !self.loading => {
                     let finish = if key.code == K::Char('q') {
                         Finish::Quit
                     } else {
@@ -1309,11 +1449,11 @@ impl App {
                     }
                     return;
                 }
-                K::Char(digit @ '1'..='9') => {
+                K::Char(digit @ '1'..='9') if ctrl || key.modifiers == M::ALT => {
                     self.switch_tab(digit as usize - '1' as usize);
                     return;
                 }
-                K::PageUp | K::PageDown if !self.tabs.is_empty() => {
+                K::PageUp | K::PageDown if ctrl && !self.tabs.is_empty() => {
                     let count = self.tabs.len() + 1;
                     let next = if key.code == K::PageUp {
                         (self.tab + count - 1) % count
@@ -1353,10 +1493,22 @@ impl App {
                     self.focus_browser();
                     return;
                 }
-                K::Char('p') if ctrl => {
+                K::Char('t') if ctrl => {
                     self.code.dismiss();
                     self.welcome = false;
                     self.open_finder();
+                    return;
+                }
+                K::F(4) if !self.saving => {
+                    self.open_project_picker(ProjectMode::Search);
+                    return;
+                }
+                K::Char('f' | 'F') if ctrl && shifted && !self.saving => {
+                    self.open_project_picker(ProjectMode::Search);
+                    return;
+                }
+                K::Char('p') if ctrl && !self.saving => {
+                    self.open_project_picker(ProjectMode::QuickOpen);
                     return;
                 }
                 K::Char('k' | 'r')
@@ -1510,6 +1662,13 @@ impl App {
                 .extend(text.chars().filter(|ch| !ch.is_control()));
             return;
         }
+        if let Some(picker) = &mut self.project {
+            picker
+                .input
+                .extend(text.chars().filter(|ch| !ch.is_control()));
+            picker.edited();
+            return;
+        }
         if matches!(self.prompt, Prompt::Open | Prompt::Ssh | Prompt::NewFile) {
             self.input
                 .extend(text.chars().filter(|ch| !ch.is_control()));
@@ -1591,6 +1750,9 @@ impl App {
             );
             return (0, s.size().1.saturating_sub(1));
         }
+        if let Some(picker) = &self.project {
+            return picker.draw(s);
+        }
         let (w, h) = s.size();
         let top_edge = self.draw_tabs(s);
         let tree_focused = matches!(self.prompt, Prompt::Browser | Prompt::NewFile);
@@ -1655,7 +1817,7 @@ impl App {
             Prompt::Search => "Find: ",
             Prompt::HostKey => "Accept host key? [y/N]",
             Prompt::Recovery => "Local copy path: ",
-            Prompt::Browser | Prompt::NewFile | Prompt::Open => "",
+            Prompt::Browser | Prompt::NewFile | Prompt::Open | Prompt::Project => "",
             Prompt::None => "",
         };
         if self.prompt != Prompt::None {

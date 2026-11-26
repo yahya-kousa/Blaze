@@ -3,6 +3,7 @@ pub mod buffer;
 pub mod daemon;
 pub mod editor;
 pub mod lsp;
+pub mod project;
 pub mod render;
 pub mod syntax;
 pub mod terminal;

@@ -61,6 +61,10 @@ pub enum DaemonRequest {
     OpenNew {
         path: String,
     },
+    ScanProject {
+        root: String,
+        query: Option<String>,
+    },
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub enum DaemonResponse {
@@ -104,6 +108,10 @@ pub enum DaemonResponse {
     Directory {
         path: String,
         entries: Vec<DirectoryEntry>,
+    },
+    ProjectMatches(Vec<crate::project::Match>),
+    ProjectDone {
+        limited: bool,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

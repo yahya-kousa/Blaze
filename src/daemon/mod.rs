@@ -10,6 +10,10 @@ use protocol::{
 };
 use std::{
     io::{self, Read, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
 };
 use tokio::{runtime::Builder, sync::mpsc};
@@ -40,6 +44,8 @@ fn session(mut input: impl Read, tx: mpsc::Sender<Response>) -> io::Result<()> {
     let mut files = Files::default();
     let mut ready = false;
     let mut proxy: Option<Proxy> = None;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut project_scan: Option<tokio::task::JoinHandle<()>> = None;
     let result = (|| {
         while let Some(request) = read_frame(&mut input)? {
             let result = match request {
@@ -57,6 +63,34 @@ fn session(mut input: impl Read, tx: mpsc::Sender<Response>) -> io::Result<()> {
                 _ if !ready => Ok(Response::error(400, "version handshake required")),
                 Request::Ping => Ok(Response::Pong),
                 Request::ListDirectory { path } => files::list_directory(&path),
+                Request::ScanProject { root, query } => {
+                    if project_scan.as_ref().is_some_and(|job| !job.is_finished()) {
+                        Ok(Response::error(409, "project scan already running"))
+                    } else {
+                        let tx = tx.clone();
+                        let cancelled = cancelled.clone();
+                        project_scan = Some(runtime.spawn_blocking(move || {
+                            let result = crate::project::scan(
+                                std::path::Path::new(&root),
+                                query.as_deref(),
+                                |batch| {
+                                    if cancelled.load(Ordering::Relaxed) {
+                                        return Err(io::ErrorKind::Interrupted.into());
+                                    }
+                                    tx.blocking_send(Response::ProjectMatches(batch))
+                                        .map_err(io::Error::other)
+                                },
+                            );
+                            if !cancelled.load(Ordering::Relaxed) {
+                                let _ = tx.blocking_send(match result {
+                                    Ok(limited) => Response::ProjectDone { limited },
+                                    Err(error) => Response::error(400, error),
+                                });
+                            }
+                        }));
+                        continue;
+                    }
+                }
                 Request::OpenFile { path } => files.open(path, false),
                 Request::OpenNew { path } => files.open(path, true),
                 Request::SaveFile {
@@ -109,6 +143,7 @@ fn session(mut input: impl Read, tx: mpsc::Sender<Response>) -> io::Result<()> {
         }
         Ok(())
     })();
+    cancelled.store(true, Ordering::Relaxed);
     if let Some(p) = proxy {
         runtime.block_on(p.stop())
     }

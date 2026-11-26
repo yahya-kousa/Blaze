@@ -720,6 +720,58 @@ pub struct Remote {
     session: Arc<client::Handle<Verifier>>,
 }
 impl Remote {
+    pub(super) async fn scan_project(
+        &self,
+        root: String,
+        query: Option<String>,
+        output: &mpsc::Sender<crate::project::Event>,
+    ) -> io::Result<bool> {
+        let mut stream = daemon_stream(&self.session).await?;
+        let scan = async {
+            send_frame(
+                &mut stream,
+                Req::Handshake {
+                    protocol_version: VERSION,
+                },
+            )
+            .await?;
+            if !matches!(
+                timeout(Duration::from_secs(30), read_frame(&mut stream)).await??,
+                Res::HandshakeAck {
+                    protocol_version: VERSION,
+                    ..
+                }
+            ) {
+                return Err(invalid("incompatible remote Blaze daemon"));
+            }
+            send_frame(&mut stream, Req::ScanProject { root, query }).await?;
+            loop {
+                match timeout(Duration::from_secs(60), read_frame(&mut stream)).await? {
+                    Ok(Res::ProjectMatches(batch)) => {
+                        output
+                            .send(crate::project::Event::Batch(batch))
+                            .await
+                            .map_err(io::Error::other)?;
+                    }
+                    Ok(Res::ProjectDone { limited }) => return Ok(limited),
+                    Ok(Res::Error { message, .. }) => return Err(io::Error::other(message)),
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                        return Err(io::Error::other("Project search channel closed. Check the connection or update remote Blaze."));
+                    }
+                    Ok(_) => return Err(invalid("unexpected project scan response")),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = output.closed() => Ok(false),
+            result = scan => result,
+        };
+        let _ = timeout(Duration::from_secs(1), stream.shutdown()).await;
+        result
+    }
+
     pub(crate) async fn start_lsp(
         &self,
         language_id: String,

@@ -92,6 +92,38 @@ fn delta(start_byte: u64, end_byte: u64, text: &str) -> ByteDelta {
         replacement: text.into(),
     }
 }
+
+#[test]
+fn project_search_streams_bounded_batches() {
+    let dir = tempdir().unwrap();
+    let lines = "π KEYWORD\n".repeat(260);
+    fs::write(dir.path().join("source.txt"), lines).unwrap();
+    fs::write(dir.path().join(".hidden"), "KEYWORD").unwrap();
+    fs::write(dir.path().join("binary"), b"\0KEYWORD").unwrap();
+    let mut client = Client::spawn(&mut Command::new(env!("CARGO_BIN_EXE_blaze")));
+    client.handshake();
+    let mut reply = client.call(Req::ScanProject {
+        root: dir.path().to_string_lossy().into_owned(),
+        query: Some("KEYWORD".into()),
+    });
+    let (mut total, mut nonempty) = (0, 0);
+    while let Res::ProjectMatches(batch) = reply {
+        assert!(batch.len() <= 128);
+        nonempty += usize::from(!batch.is_empty());
+        for hit in batch {
+            assert_eq!(hit.path, "source.txt");
+            assert_eq!(hit.location, Some((total, 2)));
+            total += 1;
+        }
+        reply = client.recv();
+    }
+    assert!(matches!(reply, Res::ProjectDone { limited: false }));
+    assert_eq!(total, 260);
+    assert!(nonempty >= 3);
+    assert!(matches!(client.call(Req::Ping), Res::Pong));
+    client.finish();
+}
+
 #[test]
 fn executable_delta_full_and_conflicts() {
     let dir = tempdir().unwrap();

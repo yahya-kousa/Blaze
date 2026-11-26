@@ -294,7 +294,7 @@ def check(directory, binary, latency=False):
             send(b"s")
             wait(b"XYZoriginal")
             assert local.read_text() == "XLOCALWORK"
-            send(b"\x10" + os.fsencode(f"file://{local.parent}/loc"))
+            send(b"\x14" + os.fsencode(f"file://{local.parent}/loc"))
             wait(b"local.txt")
             send(b"\t\r")
             wait(b"XLOCALWORK")
@@ -308,11 +308,11 @@ def check(directory, binary, latency=False):
         (browse / "child" / "unopened.txt").write_text("existing")
         with editor(binary, f"ssh://testhost{browse}", env) as (p, wait, send):
             wait(b"child/")
-            send(b"\x10CHI\t")
+            send(b"\x14CHI\t")
             wait(b"other file.txt")
             send(b"\x1b[B\t\r")
             wait(b"REMOTE PATH WITH SPACES")
-            send(b"\x10child/IT\t\r")
+            send(b"\x14child/IT\t\r")
             wait(b"inside"); send(b"Z\x13")
             eventually(lambda: (browse / "child" / "item.txt").read_text() == "Zinside")
             wait(b"Saved")
@@ -337,6 +337,19 @@ def check(directory, binary, latency=False):
             send(b"new contents\x13")
             eventually(lambda: created.exists() and created.read_text() == "new contents")
             send(b"\x0f"); wait(b"n new")
+            send(b"\x11"); assert p.wait(timeout=5) == 0
+        with editor(binary, f"ssh://testhost{browse}", env) as (p, wait, send):
+            wait(b"child/")
+            send(b"\x10othf")
+            wait(b"child/other file.txt")
+            send(b"\r")
+            wait(b"UREMOTE PATH WITH SPACES")
+            send(b"\x1bOSZinside\r")  # F4, query, Enter
+            wait(b"child/item.txt:1:1")
+            send(b"\r")
+            wait(b"BLAZE] item.txt")
+            send(b"!\x13")
+            eventually(lambda: (browse / "child" / "item.txt").read_text() == "!Zinside")
             send(b"\x11"); assert p.wait(timeout=5) == 0
         if shutil.which("clangd"):
             source = browse / "complete.c"

@@ -153,6 +153,40 @@ impl Worker {
     pub fn path_directory(&self, id: u64, path: PathBuf) {
         self.run(move || Reply::PathDirectory(id, list_directory(&path)));
     }
+    pub fn scan_project(
+        &self,
+        root: PathBuf,
+        query: Option<String>,
+        remote: Option<ssh::Remote>,
+    ) -> mpsc::Receiver<crate::project::Event> {
+        use crate::project::{self, Event};
+        let (tx, rx) = mpsc::channel(4);
+        if let Some(remote) = remote {
+            self.runtime.spawn(async move {
+                let result = remote
+                    .scan_project(root.to_string_lossy().into_owned(), query, &tx)
+                    .await;
+                let _ = tx
+                    .send(match result {
+                        Ok(limited) => Event::Done { limited },
+                        Err(error) => Event::Error(error.to_string()),
+                    })
+                    .await;
+            });
+        } else {
+            self.runtime.spawn_blocking(move || {
+                let result = project::scan(&root, query.as_deref(), |batch| {
+                    tx.blocking_send(Event::Batch(batch))
+                        .map_err(io::Error::other)
+                });
+                let _ = tx.blocking_send(match result {
+                    Ok(limited) => Event::Done { limited },
+                    Err(error) => Event::Error(error.to_string()),
+                });
+            });
+        }
+        rx
+    }
     pub fn open_path(&self, path: PathBuf) {
         self.run(move || match fs::metadata(&path) {
             Ok(meta) if meta.is_dir() => Reply::Directory(list_directory(&path)),

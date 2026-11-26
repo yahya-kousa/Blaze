@@ -68,7 +68,7 @@ def check(mode, path=None, env=None):
             read_until(master, b"Saved", complete_frame=True)
             assert path.read_text() == "CLEARED"
             project = path.parent / "project"
-            os.write(master, b"\x10PROJ")
+            os.write(master, b"\x14PROJ")
             read_until(master, b"project/", complete_frame=True)
             os.write(master, b"\t")
             read_until(master, b"nested/", complete_frame=True)
@@ -94,11 +94,15 @@ def check(mode, path=None, env=None):
             second = path.with_name("Second.txt")
             third = path.with_name("Third.txt")
             read_until(master, b"ALPHA_BUFFER", complete_frame=True)
-            os.write(master, b"x\x10seCO")
+            os.write(master, b"x\x14seCO")
             read_until(master, b"Second.txt", complete_frame=True)
             os.write(master, b"\t\r")
             read_until(master, b"BRAVO_BUFFER", complete_frame=True)
             os.write(master, b"y\x1b[49;5u")  # Ctrl+1 via the enhanced keyboard protocol
+            read_until(master, b"xALPHA", complete_frame=True)
+            os.write(master, b"\x1b2")  # Alt+2 via the legacy Escape prefix
+            read_until(master, b"yBRAVO", complete_frame=True)
+            os.write(master, b"\x1b[49;3u")  # Alt+1 via the enhanced keyboard protocol
             read_until(master, b"xALPHA", complete_frame=True)
             os.write(master, b"Z\x1a\x17")  # Undo in this tab, then Ctrl+W
             read_until(master, b"Close tab with unsaved changes?", complete_frame=True)
@@ -108,13 +112,27 @@ def check(mode, path=None, env=None):
             read_until(master, b"xALPHA", complete_frame=True)
             assert path.read_text() == "ALPHA_BUFFER"
             assert second.read_text() == "yBRAVO_BUFFER"
-            os.write(master, b"\x10thi")
+            os.write(master, b"\x14thi")
             read_until(master, b"Third.txt", complete_frame=True)
             os.write(master, b"\t\r")
             read_until(master, b"CHARLIE_BUFFER", complete_frame=True)
             os.write(master, b"t\x11")
             read_until(master, b"Unsaved changes:", complete_frame=True)
             os.write(master, b"s")
+        elif mode == "project_picker":
+            read_until(master, b"ROOT_BUFFER", complete_frame=True)
+            os.write(master, b"\x10scrpaint")
+            read_until(master, b"src/ScreenPainter.txt", complete_frame=True)
+            os.write(master, b"\r")
+            read_until(master, b"PAINTER_BUFFER", complete_frame=True)
+            os.write(master, b"\x1b[102;6uTOKEN\r")  # Ctrl+Shift+F, query, Enter
+            read_until(master, b"src/feature.txt:2:4", complete_frame=True)
+            os.write(master, b"\r")
+            read_until(master, b"DESTINATION", complete_frame=True)
+            os.write(master, b"!\x13")
+            read_until(master, b"Saved", complete_frame=True)
+            assert (path.parent / "src" / "feature.txt").read_text() == "DESTINATION\nπ  !TOKEN trailer\n"
+            os.write(master, b"\x11")
         elif mode == "clipboard":
             read_until(master, b"three", complete_frame=True)
             os.write(master, b"\x1b[1;6C\x1b[1;6C\x03\x1b[F|\x16\x13")
@@ -319,6 +337,16 @@ with tempfile.TemporaryDirectory() as directory:
     (root / "Second.txt").write_text("BRAVO_BUFFER")
     (root / "Third.txt").write_text("CHARLIE_BUFFER")
     check("tabs", path)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    path = root / "workspace.txt"
+    path.write_text("ROOT_BUFFER")
+    (root / "src").mkdir()
+    (root / "src" / "ScreenPainter.txt").write_text("PAINTER_BUFFER")
+    (root / "src" / "feature.txt").write_text("DESTINATION\nπ  TOKEN trailer\n")
+    check("project_picker", path)
 
 
 with tempfile.TemporaryDirectory() as directory:

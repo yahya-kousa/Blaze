@@ -14,19 +14,22 @@ target/release/blaze 'ssh://user@host/home/user/project/'
 
 Omit the path for a new local buffer. Opening a directory shows its file tree. Use **Up** and **Down** to select an entry, **Enter** to open a file or expand a folder, **Left** to collapse a folder or move to its parent entry, and **Backspace** to move the tree root up a directory. Press **n** to name a new file. Its first save creates it on disk.
 
-Press **Ctrl+P** and start typing a file or directory path. Suggestions match case-insensitively. Use **Up** and **Down** to choose a suggestion, **Tab** to fill in its actual spelling, and **Enter** to open the path. Completing a directory adds a trailing slash so you can keep navigating. Relative paths start at the tree root when a tree is open. Use an absolute `file:///…` path to return from SSH to a local file or directory. **Ctrl+K** accepts a host, SSH alias, or URL and connects from inside the editor.
+Press **Ctrl+T** and start typing a file or directory path. Suggestions match case-insensitively. Use **Up** and **Down** to choose a suggestion, **Tab** to fill in its actual spelling, and **Enter** to open the path. Completing a directory adds a trailing slash so you can keep navigating. Relative paths start at the tree root when a tree is open. Use an absolute `file:///…` path to return from SSH to a local file or directory. **Ctrl+K** accepts a host, SSH alias, or URL and connects from inside the editor.
+
+**Ctrl+P** opens fuzzy Quick Open. Type part of a filename or path, then use **Up/Down** and **Enter** to open it. **Ctrl+Shift+F** (or **F4**) opens project search. Enter a case-sensitive literal and press **Enter** to search, then choose a line and press **Enter** again to jump to the match. Both scan from the file tree root, the first opened file’s parent, or the current directory when starting locally without a file. The scanners skip hidden entries, symlinks, `target`, and `node_modules`. Text search skips binary, non-UTF-8, and files larger than 8 MiB. Over SSH, the daemon scans files on the host and streams back paths and matching lines. Update an installed remote Blaze binary to use these features.
 
 Open multiple files in tabs in the current local or SSH workspace. Each tab keeps its edits and cursor position. **Ctrl+W** closes the current tab and prompts if it has unsaved changes. Changing workspaces or quitting prompts for unsaved changes across all tabs. Number shortcuts require a terminal that reports modified digits. **Ctrl+PageUp/PageDown** cycles through the tabs.
 
 | Key | Action |
 |---|---|
 | Ctrl+S | Save |
-| Ctrl+1 through Ctrl+9 | Switch to the corresponding tab |
+| Ctrl+1–9 / Alt+1–9 | Switch to the corresponding tab |
 | Ctrl+PageUp / Ctrl+PageDown | Switch to the previous / next tab |
 | Ctrl+W | Close the current tab |
 | Ctrl+Q | Quit with a prompt for unsaved changes |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+F | Search forward. Enter and Shift+Enter move between matches |
+| Ctrl+Shift+F / F4 | Find text across the project |
 | Ctrl+G | Go to a line |
 | Shift + arrow keys | Extend selection |
 | Ctrl+Left / Ctrl+Right | Move by word |
@@ -34,7 +37,8 @@ Open multiple files in tabs in the current local or SSH workspace. Each tab keep
 | Ctrl+Backspace | Delete the previous word or the active selection |
 | Ctrl+A | Select the entire buffer |
 | Ctrl+C / Ctrl+V | Copy the selection / paste at the cursor or replace the selection |
-| Ctrl+P | Open a file or directory by path |
+| Ctrl+P | Open a project file by fuzzy filename or path |
+| Ctrl+T | Open a file or directory by path |
 | Ctrl+K | Connect to an SSH host |
 | Ctrl+Shift+E / F2 | Toggle the file tree |
 | Ctrl+E / F3 | Move focus between the tree and the editor. Ctrl+E also opens a hidden tree |
