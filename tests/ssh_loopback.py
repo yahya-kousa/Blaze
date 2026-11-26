@@ -47,6 +47,8 @@ def daemon_fixture(binary, directory):
                 tag, = struct.unpack_from("<I", data, 12 + path_size + 32 + 1)
                 with (directory / "saves").open("a") as log:
                     print("delta" if tag == 0 else "full", file=log)
+                with (directory / "save_sizes").open("a") as log:
+                    print(len(header) + len(data), file=log)
             daemon.stdin.write(header + data)
             daemon.stdin.flush()
         daemon.stdin.close()
@@ -79,7 +81,7 @@ def delayed_copy(source, target, delay):
 
 class Server:
     """One inetd-mode sshd per accepted socket, allowing an actual TCP drop."""
-    def __init__(self, directory, binary, delay=0):
+    def __init__(self, directory, binary, delay=0, terminal_command=None):
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen()
@@ -93,6 +95,9 @@ class Server:
         self.directory = directory
         force = shlex.join([sys.executable, str(Path(__file__).resolve()), "--fixture",
                             str(binary), str(directory)])
+        if terminal_command is not None:
+            force = shlex.join(terminal_command)
+        permit_tty = "yes" if terminal_command is not None else "no"
         config = directory / "sshd_config"
         config.write_text(f"""HostKey {directory}/host
 AuthorizedKeysFile {directory}/identity.pub
@@ -103,7 +108,7 @@ KbdInteractiveAuthentication no
 UsePAM no
 StrictModes no
 DisableForwarding yes
-PermitTTY no
+PermitTTY {permit_tty}
 ForceCommand {force}
 """)
         self.cmd = [shutil.which("sshd"), "-i", "-e", "-f", str(config)]
