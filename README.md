@@ -2,7 +2,29 @@
 
 Blaze is a Rust terminal editor for local files and SSH hosts. It keeps editing and rendering on the client, sends edit deltas when saving remotely, and offers syntax highlighting and autocomplete while you type.
 
-## Build and run
+## Install on Linux
+
+Download the archive and matching checksum for your CPU from [GitHub Releases](https://github.com/yahya-kousa/Blaze/releases/latest). Choose `x86_64` for most Intel or AMD PCs, or `aarch64` for ARM64. In the download directory, run:
+
+```sh
+arch=$(uname -m)
+sha256sum -c "blaze-linux-$arch.tar.gz.sha256"
+tar -xzf "blaze-linux-$arch.tar.gz"
+cd "blaze-linux-$arch"
+./install.sh --set-default
+```
+
+The installer adds `blaze` to `~/.local/bin` and registers **Blaze** in the app launcher and your file manager’s **Open With** menu. The `--set-default` option makes Blaze open supported text, Markdown, and source files when you double-click them. Run `./install.sh` by itself to keep your current defaults. Put `~/.local/bin` on your shell’s `PATH` if needed.
+
+The desktop launcher uses your configured terminal through `xdg-terminal-exec` if available, or finds an installed terminal such as Kitty, Foot, or Konsole.
+
+```sh
+blaze --version
+blaze notes.md
+blaze 'ssh://user@host/home/user/project/'
+```
+
+### Build from source
 
 Use a recent stable Rust toolchain and a C compiler for the Tree-sitter grammars.
 
@@ -11,6 +33,10 @@ cargo build --release --locked
 target/release/blaze notes.txt
 target/release/blaze 'ssh://user@host/home/user/project/'
 ```
+
+Run `./install.sh --set-default` from the source checkout to build and install for the current user.
+
+Pushing a version tag such as `v0.1.0` runs the [release workflow](.github/workflows/release.yml), which tests both Linux builds and publishes their archives and checksums.
 
 Omit the path for a new local buffer. Opening a directory shows its file tree. Use **Up** and **Down** to select an entry, **Enter** to open a file or expand a folder, **Left** to collapse a folder or move to its parent entry, and **Backspace** to move the tree root up a directory. Press **n** to name a new file. Its first save creates it on disk.
 

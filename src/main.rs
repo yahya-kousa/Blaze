@@ -10,6 +10,7 @@ use crossterm::{
     terminal::size,
 };
 use std::{
+    ffi::OsStr,
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -20,12 +21,34 @@ use std::{
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let first = args.next();
-    if args.next().is_some() {
-        return Err(io::Error::other("Usage: blaze [path | --daemon]"));
+    let mut first = args.next();
+    let positional = first.as_deref() == Some(OsStr::new("--"));
+    if positional {
+        first = args.next();
     }
-    if first.as_deref() == Some(std::ffi::OsStr::new("--daemon")) {
-        return blaze::daemon::serve(io::stdin().lock(), io::BufWriter::new(io::stdout()));
+    if args.next().is_some() {
+        return Err(io::Error::other(
+            "Usage: blaze [--] [path | ssh://user@host/path]",
+        ));
+    }
+    if !positional {
+        match first.as_deref() {
+            Some(arg) if arg == "--daemon" => {
+                return blaze::daemon::serve(io::stdin().lock(), io::BufWriter::new(io::stdout()));
+            }
+            Some(arg) if arg == "--version" || arg == "-V" => {
+                println!("blaze {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Some(arg) if arg == "--help" || arg == "-h" => {
+                println!(
+                    "Blaze {}\n\nUsage: blaze [--] [path | ssh://user@host/path]\n\n  -h, --help     Show this help\n  -V, --version  Show the installed version\n  --daemon       Start the remote RPC daemon",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
     }
     let path = first.map(std::path::PathBuf::from);
     let quit = Arc::new(AtomicBool::new(false));

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Blaze
+GenericName=Text Editor
+Comment=Edit local and SSH files from the terminal
+Icon=accessories-text-editor
+Terminal=false
+Categories=Utility;TextEditor;
+Keywords=text;editor;code;ssh;
+MimeType=text/plain;text/markdown;text/x-c;text/x-chdr;text/x-c++src;text/x-c++hdr;text/rust;text/x-python;text/x-java;text/x-shellscript;text/x-makefile;application/json;application/toml;application/yaml;

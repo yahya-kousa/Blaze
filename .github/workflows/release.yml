@@ -1,0 +1,60 @@
+name: Linux release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        run: |
+          rustup update stable
+          cargo +stable test --locked
+          cargo +stable build --release --locked
+          target/release/blaze --version
+      - name: Package and verify installation
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          scripts/package-linux.sh target/release/blaze "$ARCH" dist
+          (cd dist && sha256sum --check "blaze-linux-$ARCH.tar.gz.sha256")
+          stage=$(mktemp -d)
+          tar -xzf "dist/blaze-linux-$ARCH.tar.gz" -C "$stage"
+          BLAZE_BIN_DIR="$stage/bin" XDG_DATA_HOME="$stage/share" "$stage/blaze-linux-$ARCH/install.sh"
+          "$stage/bin/blaze" --version
+          test -f "$stage/share/applications/tech.yahyak.Blaze.desktop"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blaze-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

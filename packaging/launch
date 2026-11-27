@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+if command -v xdg-terminal-exec >/dev/null 2>&1; then
+    exec xdg-terminal-exec "$@"
+fi
+
+for terminal in kitty foot alacritty wezterm konsole gnome-terminal xfce4-terminal xterm; do
+    command -v "$terminal" >/dev/null 2>&1 || continue
+    case "$terminal" in
+        kitty|foot) exec "$terminal" "$@" ;;
+        wezterm) exec "$terminal" start -- "$@" ;;
+        gnome-terminal) exec "$terminal" -- "$@" ;;
+        xfce4-terminal) exec "$terminal" --execute "$@" ;;
+        *) exec "$terminal" -e "$@" ;;
+    esac
+done
+printf '%s\n' 'Blaze needs a graphical terminal emulator. Run blaze from a terminal or install one.' >&2
+exit 1
