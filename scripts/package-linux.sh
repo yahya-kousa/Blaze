@@ -20,5 +20,6 @@ install -m 755 -- "$binary" "$stage/$name/blaze"
 install -m 755 -- "$root/install.sh" "$stage/$name/install.sh"
 install -m 755 -- "$root/packaging/launch" "$stage/$name/packaging/launch"
 install -m 644 -- "$root/packaging/blaze.desktop" "$stage/$name/packaging/blaze.desktop"
+install -m 644 -- "$root/packaging/blaze-icon.png" "$stage/$name/packaging/blaze-icon.png"
 tar -czf "$output/$name.tar.gz" -C "$stage" "$name"
 (cd "$output" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

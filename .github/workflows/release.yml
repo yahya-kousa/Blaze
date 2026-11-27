@@ -37,6 +37,7 @@ jobs:
           BLAZE_BIN_DIR="$stage/bin" XDG_DATA_HOME="$stage/share" "$stage/blaze-linux-$ARCH/install.sh"
           "$stage/bin/blaze" --version
           test -f "$stage/share/applications/tech.yahyak.Blaze.desktop"
+          cmp packaging/blaze-icon.png "$stage/share/icons/hicolor/256x256/apps/tech.yahyak.Blaze.png"
       - uses: actions/upload-artifact@v4
         with:
           name: blaze-linux-${{ matrix.arch }}

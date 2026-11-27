@@ -40,13 +40,15 @@ fi
 
 apps="$data_dir/applications"
 desktop_id=tech.yahyak.Blaze.desktop
-mkdir -p -- "$bin_dir" "$data_dir/blaze" "$apps"
+icons="$data_dir/icons/hicolor/256x256/apps"
+mkdir -p -- "$bin_dir" "$data_dir/blaze" "$apps" "$icons"
 new_binary=$(mktemp -- "$bin_dir/.blaze.XXXXXXXX")
 new_desktop=
 trap 'rm -f -- "$new_binary" "${new_desktop:-}"' EXIT
 new_desktop=$(mktemp -- "$apps/.blaze.XXXXXXXX.desktop")
 install -m 755 -- "$binary" "$new_binary"
 install -m 755 -- "$root/packaging/launch" "$data_dir/blaze/launch"
+install -m 644 -- "$root/packaging/blaze-icon.png" "$icons/${desktop_id%.desktop}.png"
 
 # Desktop entries and their quoted Exec arguments each have an escape layer.
 desktop_arg() {

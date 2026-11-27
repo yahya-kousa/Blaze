@@ -1,5 +1,7 @@
 # Blaze
 
+<img src="packaging/blaze-icon.png" alt="Blaze flame logo" width="112" height="112">
+
 Blaze is a Rust terminal editor for local files and SSH hosts. It keeps editing and rendering on the client, sends edit deltas when saving remotely, and offers syntax highlighting and autocomplete while you type.
 
 ## Install on Linux
