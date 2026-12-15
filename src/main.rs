@@ -1,6 +1,7 @@
 mod app;
 mod browser;
 mod clipboard;
+mod update;
 use blaze::{
     render::screen::Screen,
     terminal::{self, TerminalGuard},
@@ -33,6 +34,7 @@ fn main() -> io::Result<()> {
     }
     if !positional {
         match first.as_deref() {
+            Some(arg) if arg == "update" => return update::run(),
             Some(arg) if arg == "--daemon" => {
                 return blaze::daemon::serve(io::stdin().lock(), io::BufWriter::new(io::stdout()));
             }
@@ -42,7 +44,7 @@ fn main() -> io::Result<()> {
             }
             Some(arg) if arg == "--help" || arg == "-h" => {
                 println!(
-                    "Blaze {}\n\nUsage: blaze [--] [path | ssh://user@host/path]\n\n  -h, --help     Show this help\n  -V, --version  Show the installed version\n  --daemon       Start the remote RPC daemon",
+                    "Blaze {}\n\nUsage: blaze [--] [path | ssh://user@host/path]\n\n  -h, --help     Show this help\n  -V, --version  Show the installed version\n  update         Install the latest Linux release (use -- update to open a file named update)\n  --daemon       Start the remote RPC daemon",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

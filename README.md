@@ -26,6 +26,12 @@ blaze notes.md
 blaze 'ssh://user@host/home/user/project/'
 ```
 
+### Update on Linux
+
+Run `blaze update` to install the latest stable GitHub release. This requires `curl`, `tar` with gzip support, and write access to the directory containing the executable. Blaze checks the archive’s SHA-256 checksum and the new binary’s version before replacing the executable. Restart open editors to use the update. Launcher files and file associations stay unchanged.
+
+If you have v0.1.1 or earlier, install a newer build once using the archive or source instructions. To edit a file named `update`, run `blaze -- update`.
+
 ### Build from source
 
 Use a recent stable Rust toolchain and a C compiler for the Tree-sitter grammars.

@@ -143,6 +143,7 @@ dependencies = [
  "ropey",
  "russh",
  "russh-keys",
+ "semver",
  "serde",
  "serde_bytes",
  "serde_json",
