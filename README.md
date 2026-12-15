@@ -74,6 +74,7 @@ Open multiple files in tabs in the current local or SSH workspace. Each tab keep
 | Ctrl+R | Save an emergency local copy of the remote buffer |
 | Ctrl+Space | Request suggestions on demand |
 | Up / Down, Tab, Esc | Navigate, accept, or dismiss suggestions |
+| Alt+Z / F6 | Toggle soft wrap for the current tab (off by default). Long lines fit the editor width without inserting newlines. |
 | F5 | Retry starting the language server |
 | F1 | Show documentation for the symbol at the cursor |
 | F8 | List diagnostics for the current buffer |

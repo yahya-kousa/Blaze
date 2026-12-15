@@ -1631,6 +1631,17 @@ impl App {
             let ctrl = key.modifiers.contains(M::CONTROL);
             let shifted = key.modifiers.contains(M::SHIFT);
             match key.code {
+                K::F(6) | K::Char('z') if key.code == K::F(6) || key.modifiers == M::ALT => {
+                    self.code.dismiss();
+                    self.document.editor.toggle_wrap();
+                    self.status = if self.document.editor.soft_wrap {
+                        "Soft wrap on"
+                    } else {
+                        "Soft wrap off"
+                    }
+                    .into();
+                    return;
+                }
                 K::F(2) => {
                     self.code.dismiss();
                     self.welcome = false;
@@ -1975,7 +1986,12 @@ impl App {
         }
 
         let (line, col) = self.document.editor.location();
-        let right = format_args!("Ln {}, Col {} | UTF-8 | {}µs", line + 1, col + 1, us);
+        let wrap = if self.document.editor.soft_wrap {
+            "Wrap | "
+        } else {
+            ""
+        };
+        let right = format_args!("{wrap}Ln {}, Col {} | UTF-8 | {}µs", line + 1, col + 1, us);
         let prompt = match self.prompt {
             Prompt::Ssh => "SSH host or URL: ",
             Prompt::Switch => "Switch with unsaved changes? [S]ave all  [D]iscard all  [C]ancel",
