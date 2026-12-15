@@ -32,7 +32,7 @@ pub fn compose(screen: &mut Screen, welcome: bool, frame_us: u128) {
         r"  ) )  ",
         r" ( ( ) ",
         r"  \_/  ",
-        "BLAZE  0.1.0",
+        concat!("BLAZE  ", env!("CARGO_PKG_VERSION")),
         "Ctrl+Q  Quit",
     ];
     if welcome && h > lines.len() {

@@ -38,6 +38,8 @@ target/release/blaze 'ssh://user@host/home/user/project/'
 
 Run `./install.sh --set-default` from the source checkout to build and install for the current user.
 
+To update from an existing checkout, run `git pull --ff-only` followed by `./install.sh`. For a binary install, download and verify the new archive as above and run its `./install.sh`. Both methods keep your current file associations. Restart Blaze and check `blaze --version`.
+
 Pushing a version tag such as `v0.1.0` runs the [release workflow](.github/workflows/release.yml), which tests both Linux builds and publishes their archives and checksums.
 
 Omit the path for a new local buffer. Opening a directory shows its file tree. Use **Up** and **Down** to select an entry, **Enter** to open a file or expand a folder, **Left** to collapse a folder or move to its parent entry, and **Backspace** to move the tree root up a directory. Press **n** to name a new file. Its first save creates it on disk.
